@@ -210,5 +210,16 @@ mod tests {
                 );
             }
         }
+
+        let strip_g = presets
+            .iter()
+            .find(|p| p.name == "strip-guidelines")
+            .expect("resolve strip-guidelines preset");
+        assert_eq!(strip_g.slots.len(), 1);
+        assert_eq!(
+            strip_g.slots.get("system_prompts/guidelines.tmpl").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(strip_g.summary(), "清空 1 个模板 (guidelines.tmpl)");
     }
 }
