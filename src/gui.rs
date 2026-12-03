@@ -1348,7 +1348,7 @@ impl AgyToolApp {
                                 .saturating_sub(bin.active_slot_bytes);
 
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 draw_kv_tag(
                                     ui,
                                     "提示词",
@@ -2637,18 +2637,49 @@ fn draw_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 fn draw_kv_tag(ui: &mut egui::Ui, k: &str, v: &str, v_col: Color32) {
-    egui::Frame::none()
-        .fill(BG_PANEL)
-        .rounding(Rounding::same(4.0))
-        .inner_margin(Margin::symmetric(6.0, 2.0))
-        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new(format!("{}:", k)).size(10.5).color(FG_MUTED));
-                ui.label(RichText::new(v).size(10.5).strong().color(v_col));
-            });
-        });
+    let pad_x = 6.0;
+    let pad_y = 2.0;
+    let gap = 4.0;
+    // 先预测量胶囊整体尺寸再 allocate_exact_size，确保 horizontal_wrapped 能准确折行、不溢出相邻列卡片
+    let max_val_w = (ui.max_rect().width() - pad_x * 2.0 - gap - 42.0).max(40.0);
+
+    let key_galley = egui::WidgetText::from(
+        RichText::new(format!("{}:", k)).size(10.5).color(FG_MUTED),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let val_galley = egui::WidgetText::from(RichText::new(v).size(10.5).strong().color(v_col))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_val_w,
+            egui::TextStyle::Body,
+        );
+
+    let text_h = key_galley.size().y.max(val_galley.size().y);
+    let total_w = pad_x * 2.0 + key_galley.size().x + gap + val_galley.size().x;
+    let total_h = pad_y * 2.0 + text_h;
+
+    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, Rounding::same(4.0), BG_PANEL);
+        p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, BORDER_LINE));
+        let key_pos = Pos2::new(
+            rect.left() + pad_x,
+            rect.center().y - key_galley.size().y * 0.5,
+        );
+        let val_pos = Pos2::new(
+            key_pos.x + key_galley.size().x + gap,
+            rect.center().y - val_galley.size().y * 0.5,
+        );
+        p.galley(key_pos, key_galley, FG_MUTED);
+        p.galley(val_pos, val_galley, v_col);
+    }
 }
 
 fn setup_fonts(ctx: &egui::Context) {
