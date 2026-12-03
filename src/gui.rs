@@ -4,9 +4,9 @@ use crate::injector::{
     HudInstallState,
 };
 use crate::patcher::{
-    check_running_processes, display_slot_name, execute_patch_operations, inspect_all_binaries,
-    kill_language_servers, local_appdata_dir, BinaryInspection, ContextMode, ProcessStatus,
-    PromptPatch, TemplateSlot,
+    check_running_processes, display_slot_name, execute_patch_operations, format_slots_bundle,
+    inspect_all_binaries, kill_language_servers, local_appdata_dir, BinaryInspection, ContextMode,
+    ProcessStatus, PromptPatch, TemplateSlot,
 };
 use crate::plugins::{
     detect_node, inspect_all_plugins, inspect_permission_optimization, install_all_plugins,
@@ -69,6 +69,28 @@ pub enum WorkerEvent {
     TaskFinished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotContentSource {
+    Current,
+    StockBackup,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotViewerState {
+    pub binary_idx: usize,
+    pub slot_idx: usize,
+    pub source: SlotContentSource,
+}
+
+enum SlotAction {
+    View(usize),
+    Copy {
+        key: String,
+        text: String,
+        desc: String,
+    },
+}
+
 pub struct AgyToolApp {
     pub active_tab: MainTab,
     pub binaries: Vec<BinaryInspection>,
@@ -82,6 +104,8 @@ pub struct AgyToolApp {
     pub selected_context_mode: ContextMode,
     pub selected_binary_tab: usize,
     pub show_slot_table: bool,
+    pub viewing_slot: Option<SlotViewerState>,
+    copy_feedback: Option<(String, Instant)>,
     pub hud_show_ctx_text: bool,
     pub logs: Vec<String>,
     pub busy: bool,
@@ -133,6 +157,8 @@ impl AgyToolApp {
             selected_context_mode: ContextMode::Unlock900K,
             selected_binary_tab: 0,
             show_slot_table: false,
+            viewing_slot: None,
+            copy_feedback: None,
             hud_show_ctx_text: false,
             logs: Vec::new(),
             busy: true,
@@ -201,6 +227,15 @@ impl AgyToolApp {
                 }
             }
         }
+        if let Some(ref vs) = self.viewing_slot {
+            let valid = binaries
+                .get(vs.binary_idx)
+                .and_then(|b| b.slots.get(vs.slot_idx))
+                .is_some();
+            if !valid {
+                self.viewing_slot = None;
+            }
+        }
         self.binaries = binaries;
         self.presets = presets;
         self.hud = hud;
@@ -217,6 +252,39 @@ impl AgyToolApp {
                 self.logs.push(line.to_string());
             }
         }
+    }
+
+    fn active_copy_key(&self) -> Option<&str> {
+        self.copy_feedback
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(k, _)| k.as_str())
+    }
+
+    fn trigger_copy(
+        &mut self,
+        ctx: &egui::Context,
+        key: impl Into<String>,
+        text: String,
+        desc: &str,
+    ) {
+        let char_cnt = text.chars().count();
+        ctx.copy_text(text);
+        self.copy_feedback = Some((key.into(), Instant::now() + Duration::from_millis(1800)));
+        self.append_log(format!(
+            "✔ 已复制 {} ({} 字) 到剪贴板。",
+            desc,
+            fmt_int(char_cnt)
+        ));
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    fn open_slot_viewer(&mut self, binary_idx: usize, slot_idx: usize) {
+        self.viewing_slot = Some(SlotViewerState {
+            binary_idx,
+            slot_idx,
+            source: SlotContentSource::Current,
+        });
     }
 
     fn spawn_refresh(&mut self, egui_ctx: egui::Context, init_select: bool) {
@@ -551,6 +619,14 @@ impl eframe::App for AgyToolApp {
             self.spawn_light_tick(ctx.clone());
         }
 
+        if let Some((_, until)) = &self.copy_feedback {
+            if Instant::now() >= *until {
+                self.copy_feedback = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
         // 1. 顶部主标题与工作区切换栏
         egui::TopBottomPanel::top("top_header")
             .frame(
@@ -785,6 +861,8 @@ impl eframe::App for AgyToolApp {
                         }
                     });
             });
+
+        self.render_slot_viewer_window(ctx);
     }
 }
 
@@ -1130,6 +1208,12 @@ impl AgyToolApp {
 
     fn render_section_01_binaries(&mut self, ui: &mut egui::Ui) {
         panel_card().show(ui, |ui| {
+            let mut copy_all_clicked = false;
+            let has_copyable_slots = self
+                .binaries
+                .get(self.selected_binary_tab)
+                .is_some_and(|b| b.exists && b.slots.iter().any(|s| s.preferred_copy_text().is_some()));
+
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("1. 目标内核文件与提示词模板分布")
@@ -1156,8 +1240,45 @@ impl AgyToolApp {
                     {
                         self.show_slot_table = !self.show_slot_table;
                     }
+
+                    let copied_hdr = self.active_copy_key() == Some("hdr_all");
+                    let copy_all_txt = if copied_hdr {
+                        "✔ 已复制全部"
+                    } else {
+                        "复制全部模板"
+                    };
+                    let copy_all_col = if copied_hdr { ACCENT_GREEN } else { FG_SUB };
+                    if ui
+                        .add_enabled(
+                            has_copyable_slots,
+                            egui::Button::new(
+                                RichText::new(copy_all_txt).size(11.0).color(copy_all_col),
+                            )
+                            .fill(BG_SUBTLE)
+                            .rounding(Rounding::same(4.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER_LINE)),
+                        )
+                        .on_hover_text("将当前选中内核的全部非空系统提示词模板拼接并复制到剪贴板")
+                        .clicked()
+                    {
+                        copy_all_clicked = true;
+                    }
                 });
             });
+            if copy_all_clicked {
+                if let Some(bin) = self.binaries.get(self.selected_binary_tab) {
+                    let has_cur = bin.slots.iter().any(|s| !s.content.is_empty());
+                    let text = format_slots_bundle(&bin.slots, !has_cur);
+                    if !text.is_empty() {
+                        let desc = format!(
+                            "{} 全部模板 ({} 项)",
+                            bin.label,
+                            bin.slots.len()
+                        );
+                        self.trigger_copy(ui.ctx(), "hdr_all", text, &desc);
+                    }
+                }
+            }
             ui.add_space(5.0);
 
             if self.binaries.is_empty() {
@@ -1279,18 +1400,48 @@ impl AgyToolApp {
                 self.selected_binary_tab = idx;
             }
 
+            let active_viewer_slot = self
+                .viewing_slot
+                .as_ref()
+                .filter(|v| v.binary_idx == self.selected_binary_tab)
+                .map(|v| v.slot_idx);
+            let active_copy_key = self.active_copy_key().map(str::to_string);
+
+            let mut pending_action: Option<SlotAction> = None;
             if let Some(active_bin) = self.binaries.get(self.selected_binary_tab) {
                 if active_bin.exists && !active_bin.slots.is_empty() {
                     ui.add_space(6.0);
-                    draw_embed_fs_memory_bar(
+                    if let Some(clicked_idx) = draw_embed_fs_memory_bar(
                         ui,
                         &active_bin.slots,
                         active_bin.total_slot_capacity,
-                    );
+                        active_viewer_slot,
+                    ) {
+                        pending_action = Some(SlotAction::View(clicked_idx));
+                    }
 
                     if self.show_slot_table {
                         ui.add_space(6.0);
-                        render_slot_details_table(ui, &active_bin.slots);
+                        if let Some(act) = render_slot_details_table(
+                            ui,
+                            &active_bin.label,
+                            &active_bin.slots,
+                            active_viewer_slot,
+                            active_copy_key.as_deref(),
+                        ) {
+                            pending_action = Some(act);
+                        }
+                    }
+                }
+            }
+
+            if let Some(act) = pending_action {
+                match act {
+                    SlotAction::View(slot_idx) => {
+                        self.open_slot_viewer(self.selected_binary_tab, slot_idx);
+                    }
+                    SlotAction::Copy { key, text, desc } => {
+                        self.trigger_copy(ui.ctx(), key, text, &desc);
                     }
                 }
             }
@@ -1701,6 +1852,348 @@ impl AgyToolApp {
             });
         });
     }
+
+    fn render_slot_viewer_window(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.viewing_slot.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.viewing_slot = None;
+            return;
+        }
+
+        let active_copy_key = self.active_copy_key().map(str::to_string);
+        let Some(bin) = self.binaries.get(viewer.binary_idx) else {
+            self.viewing_slot = None;
+            return;
+        };
+        let Some(slot) = bin.slots.get(viewer.slot_idx) else {
+            self.viewing_slot = None;
+            return;
+        };
+
+        let mut is_open = true;
+        let mut updated_viewer = viewer.clone();
+        let has_backup_diff = slot.has_distinct_stock_backup();
+        if !has_backup_diff && updated_viewer.source == SlotContentSource::StockBackup {
+            updated_viewer.source = SlotContentSource::Current;
+        }
+
+        let active_source = updated_viewer.source;
+        let displayed_text = match active_source {
+            SlotContentSource::Current => slot.content.as_str(),
+            SlotContentSource::StockBackup => {
+                slot.stock_content.as_deref().unwrap_or(slot.content.as_str())
+            }
+        };
+        let line_count = if displayed_text.is_empty() {
+            0
+        } else {
+            displayed_text.lines().count()
+        };
+        let char_count = displayed_text.chars().count();
+
+        let screen = ctx.screen_rect();
+        let win_size = Vec2::new(
+            760.0_f32.min((screen.width() - 32.0).max(480.0)),
+            480.0_f32.min((screen.height() - 32.0).max(320.0)),
+        );
+
+        let mut copy_req: Option<(String, String, String)> = None;
+        let title = format!("系统提示词原文 — {}", display_slot_name(&slot.short_name));
+
+        egui::Window::new(title)
+            .id(egui::Id::new("slot_viewer_modal"))
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(win_size)
+            .min_size(Vec2::new(500.0, 320.0))
+            .default_pos(screen.center() - win_size * 0.5)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(BG_PANEL)
+                    .rounding(Rounding::same(8.0))
+                    .stroke(Stroke::new(1.2_f32, BORDER_HOVER))
+                    .inner_margin(Margin::same(12.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    draw_badge(ui, &bin.label, ACCENT_BLUE);
+                    let (st_txt, st_col) = slot_status_meta(slot);
+                    draw_badge(ui, st_txt, st_col);
+                    if active_source == SlotContentSource::StockBackup {
+                        draw_badge(ui, "backup/*.bak 官方原版", ACCENT_GREEN);
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let next_enabled = viewer.slot_idx + 1 < bin.slots.len();
+                        if ui
+                            .add_enabled(
+                                next_enabled,
+                                egui::Button::new(RichText::new("下一项 ▶").size(11.0).color(FG_SUB))
+                                    .fill(BG_SUBTLE)
+                                    .rounding(Rounding::same(4.0))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_LINE)),
+                            )
+                            .clicked()
+                        {
+                            updated_viewer.slot_idx += 1;
+                        }
+
+                        ui.label(
+                            RichText::new(format!("{} / {}", viewer.slot_idx + 1, bin.slots.len()))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(FG_MUTED),
+                        );
+
+                        let prev_enabled = viewer.slot_idx > 0;
+                        if ui
+                            .add_enabled(
+                                prev_enabled,
+                                egui::Button::new(RichText::new("◀ 上一项").size(11.0).color(FG_SUB))
+                                    .fill(BG_SUBTLE)
+                                    .rounding(Rounding::same(4.0))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_LINE)),
+                            )
+                            .clicked()
+                        {
+                            updated_viewer.slot_idx -= 1;
+                        }
+                    });
+                });
+
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(&slot.full_name)
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(FG_MUTED),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "偏移: 0x{:08X}  |  显示: {} B ({} 字符, {} 行) / 槽位容量 {} B",
+                        slot.data_offset,
+                        fmt_int(displayed_text.len()),
+                        fmt_int(char_count),
+                        fmt_int(line_count),
+                        fmt_int(slot.data_length),
+                    ))
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .color(FG_SUB),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if has_backup_diff {
+                        let cur_active = active_source == SlotContentSource::Current;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("当前生效")
+                                        .size(10.5)
+                                        .color(if cur_active {
+                                            Color32::from_rgb(250, 252, 255)
+                                        } else {
+                                            ACCENT_BLUE
+                                        }),
+                                )
+                                .fill(if cur_active { ACCENT_BLUE } else { BG_SUBTLE })
+                                .rounding(Rounding::same(4.0))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_BLUE)),
+                            )
+                            .clicked()
+                        {
+                            updated_viewer.source = SlotContentSource::Current;
+                        }
+
+                        let stock_active = active_source == SlotContentSource::StockBackup;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("官方原版 (.bak)")
+                                        .size(10.5)
+                                        .color(if stock_active {
+                                            Color32::from_rgb(250, 252, 255)
+                                        } else {
+                                            ACCENT_GREEN
+                                        }),
+                                )
+                                .fill(if stock_active {
+                                    ACCENT_GREEN
+                                } else {
+                                    BG_SUBTLE
+                                })
+                                .rounding(Rounding::same(4.0))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_GREEN)),
+                            )
+                            .clicked()
+                        {
+                            updated_viewer.source = SlotContentSource::StockBackup;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("支持鼠标框选 / Ctrl+C 复制 · Esc 关闭")
+                                .size(10.5)
+                                .color(FG_MUTED),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let single_copied = active_copy_key.as_deref() == Some("modal_single");
+                        let single_lbl = if single_copied {
+                            "✔ 已复制"
+                        } else {
+                            "复制全文"
+                        };
+                        let single_fill = if single_copied {
+                            ACCENT_GREEN
+                        } else {
+                            ACCENT_BLUE
+                        };
+                        if ui
+                            .add_enabled(
+                                !displayed_text.is_empty(),
+                                egui::Button::new(
+                                    RichText::new(single_lbl)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(250, 252, 255)),
+                                )
+                                .fill(single_fill)
+                                .rounding(Rounding::same(4.0))
+                                .min_size(Vec2::new(78.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            let src_note = if active_source == SlotContentSource::StockBackup {
+                                " [官方原版]"
+                            } else {
+                                ""
+                            };
+                            copy_req = Some((
+                                "modal_single".to_string(),
+                                displayed_text.to_string(),
+                                format!("{}{}", slot.short_name, src_note),
+                            ));
+                        }
+
+                        let all_copied = active_copy_key.as_deref() == Some("modal_all");
+                        let all_lbl = if all_copied {
+                            "✔ 已复制全部"
+                        } else {
+                            "复制全部"
+                        };
+                        let all_col = if all_copied { ACCENT_GREEN } else { FG_SUB };
+                        let use_stock_bundle = active_source == SlotContentSource::StockBackup;
+                        let has_bundle = bin.slots.iter().any(|s| {
+                            if use_stock_bundle {
+                                !s.stock_content
+                                    .as_deref()
+                                    .unwrap_or(s.content.as_str())
+                                    .is_empty()
+                            } else {
+                                !s.content.is_empty()
+                            }
+                        });
+                        if ui
+                            .add_enabled(
+                                has_bundle,
+                                egui::Button::new(RichText::new(all_lbl).size(11.0).color(all_col))
+                                    .fill(BG_SUBTLE)
+                                    .rounding(Rounding::same(4.0))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                                    .min_size(Vec2::new(74.0, 24.0)),
+                            )
+                            .on_hover_text("将当前内核的全部非空模板按路径分段拼接并复制")
+                            .clicked()
+                        {
+                            let bundle = format_slots_bundle(&bin.slots, use_stock_bundle);
+                            let src_note = if use_stock_bundle {
+                                "全部原版模板"
+                            } else {
+                                "全部模板"
+                            };
+                            copy_req = Some((
+                                "modal_all".to_string(),
+                                bundle,
+                                format!("{} {}", bin.label, src_note),
+                            ));
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let body_h = ui.available_height().max(180.0);
+                egui::Frame::none()
+                    .fill(BG_SUBTLE)
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::same(10.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                    .show(ui, |ui| {
+                        let inner_h = (body_h - 22.0).max(150.0);
+                        ui.set_min_size(Vec2::new(ui.available_width(), inner_h));
+                        egui::ScrollArea::vertical()
+                            .id_salt((
+                                "slot_viewer_scroll",
+                                updated_viewer.binary_idx,
+                                updated_viewer.slot_idx,
+                                active_source as u8,
+                            ))
+                            .max_height(inner_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if displayed_text.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "当前槽位内容为空 (0 B)，二进制中已使用 Go 模板注释 {{/* ... */}} 填充占位。",
+                                        )
+                                        .size(11.5)
+                                        .color(FG_MUTED),
+                                    );
+                                    if has_backup_diff {
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("切换到「官方原版 (.bak)」查看原始全文")
+                                                        .size(11.5)
+                                                        .color(ACCENT_GREEN),
+                                                )
+                                                .fill(Color32::from_rgba_unmultiplied(5, 150, 105, 16))
+                                                .rounding(Rounding::same(5.0))
+                                                .stroke(Stroke::new(1.0_f32, ACCENT_GREEN)),
+                                            )
+                                            .clicked()
+                                        {
+                                            updated_viewer.source = SlotContentSource::StockBackup;
+                                        }
+                                    }
+                                } else {
+                                    let mut view_str: &str = displayed_text;
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut view_str)
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .text_color(FG_MAIN)
+                                            .desired_width(f32::INFINITY)
+                                            .frame(false),
+                                    );
+                                }
+                            });
+                    });
+            });
+
+        if !is_open {
+            self.viewing_slot = None;
+        } else {
+            self.viewing_slot = Some(updated_viewer);
+        }
+        if let Some((key, text, desc)) = copy_req {
+            self.trigger_copy(ctx, key, text, &desc);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1774,9 +2267,26 @@ fn draw_selectable_option_card(
     interact.clicked()
 }
 
-fn draw_embed_fs_memory_bar(ui: &mut egui::Ui, slots: &[TemplateSlot], total_cap: usize) {
+fn slot_status_meta(slot: &TemplateSlot) -> (&'static str, Color32) {
+    if slot.short_name.contains("identity.tmpl") {
+        ("固定保留 (网关校验)", ACCENT_GREEN)
+    } else if slot.is_stripped {
+        ("已清空 (0 字)", FG_MUTED)
+    } else if slot.is_modified {
+        ("已修改", ACCENT_BLUE)
+    } else {
+        ("官方原版", ACCENT_INDIGO)
+    }
+}
+
+fn draw_embed_fs_memory_bar(
+    ui: &mut egui::Ui,
+    slots: &[TemplateSlot],
+    total_cap: usize,
+    active_viewer_slot: Option<usize>,
+) -> Option<usize> {
     if total_cap == 0 {
-        return;
+        return None;
     }
     let desired = Vec2::new(ui.available_width(), 16.0);
     let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
@@ -1786,6 +2296,7 @@ fn draw_embed_fs_memory_bar(ui: &mut egui::Ui, slots: &[TemplateSlot], total_cap
 
     let mut x = rect.left();
     let total_w = rect.width();
+    let mut clicked_slot = None;
 
     for (idx, slot) in slots.iter().enumerate() {
         let w = if idx == slots.len() - 1 {
@@ -1820,10 +2331,17 @@ fn draw_embed_fs_memory_bar(ui: &mut egui::Ui, slots: &[TemplateSlot], total_cap
             painter.rect_filled(active_rect, Rounding::same(2.0), ACCENT_BLUE);
         }
 
-        let seg_resp = ui.interact(seg_rect, ui.id().with(("slot_bar", idx)), Sense::hover());
+        let seg_resp = ui.interact(seg_rect, ui.id().with(("slot_bar", idx)), Sense::click());
+        let is_viewing = active_viewer_slot == Some(idx);
+        if is_viewing {
+            painter.rect_stroke(seg_rect, Rounding::same(2.0), Stroke::new(1.8_f32, FG_MAIN));
+        }
         if seg_resp.hovered() {
-            painter.rect_stroke(seg_rect, Rounding::same(2.0), Stroke::new(1.2_f32, FG_MAIN));
-            seg_resp.on_hover_ui(|ui| {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if !is_viewing {
+                painter.rect_stroke(seg_rect, Rounding::same(2.0), Stroke::new(1.2_f32, FG_MAIN));
+            }
+            seg_resp.clone().on_hover_ui(|ui| {
                 ui.label(
                     RichText::new(&slot.short_name)
                         .strong()
@@ -1843,14 +2361,23 @@ fn draw_embed_fs_memory_bar(ui: &mut egui::Ui, slots: &[TemplateSlot], total_cap
                         .font(FontId::new(11.0, FontFamily::Monospace))
                         .color(FG_MUTED),
                 );
+                ui.label(
+                    RichText::new("点击色块查看完整原文与复制")
+                        .size(10.5)
+                        .strong()
+                        .color(ACCENT_BLUE),
+                );
             });
+        }
+        if seg_resp.clicked() {
+            clicked_slot = Some(idx);
         }
 
         x += w;
     }
 
     ui.add_space(3.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         legend_dot(ui, ACCENT_GREEN, "identity (身份校验区，固定保留)");
         ui.add_space(10.0);
         legend_dot(ui, ACCENT_BLUE, "已修改的核心模板");
@@ -1858,7 +2385,15 @@ fn draw_embed_fs_memory_bar(ui: &mut egui::Ui, slots: &[TemplateSlot], total_cap
         legend_dot(ui, ACCENT_INDIGO, "保留原版的模板");
         ui.add_space(10.0);
         legend_dot(ui, Color32::from_rgb(180, 192, 208), "已清空的模板 (0 字)");
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("· 点击色块可查看完整原文与复制")
+                .size(10.5)
+                .color(ACCENT_BLUE),
+        );
     });
+
+    clicked_slot
 }
 
 fn legend_dot(ui: &mut egui::Ui, color: Color32, text: &str) {
@@ -1870,29 +2405,48 @@ fn legend_dot(ui: &mut egui::Ui, color: Color32, text: &str) {
     });
 }
 
-fn render_slot_details_table(ui: &mut egui::Ui, slots: &[TemplateSlot]) {
+fn render_slot_details_table(
+    ui: &mut egui::Ui,
+    bin_label: &str,
+    slots: &[TemplateSlot],
+    active_viewer_slot: Option<usize>,
+    active_copy_key: Option<&str>,
+) -> Option<SlotAction> {
+    let mut action: Option<SlotAction> = None;
     egui::Frame::none()
         .fill(BG_SUBTLE)
         .rounding(Rounding::same(5.0))
-        .inner_margin(Margin::symmetric(8.0, 5.0))
+        .inner_margin(Margin::symmetric(8.0, 6.0))
         .stroke(Stroke::new(1.0_f32, BORDER_LINE))
         .show(ui, |ui| {
             egui::Grid::new("embed_slots_grid")
                 .striped(true)
-                .spacing(Vec2::new(14.0, 3.0))
+                .spacing(Vec2::new(14.0, 4.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("模板名称").size(10.5).strong().color(FG_SUB));
+                    ui.label(RichText::new("模板名称 (点击查看)").size(10.5).strong().color(FG_SUB));
                     ui.label(RichText::new("文件偏移").size(10.5).strong().color(FG_SUB));
                     ui.label(RichText::new("当前字数 / 原字数").size(10.5).strong().color(FG_SUB));
                     ui.label(RichText::new("状态").size(10.5).strong().color(FG_SUB));
+                    ui.label(RichText::new("操作").size(10.5).strong().color(FG_SUB));
                     ui.end_row();
 
-                    for s in slots {
-                        ui.label(
-                            RichText::new(&s.short_name)
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(FG_MAIN),
+                    for (idx, s) in slots.iter().enumerate() {
+                        let is_viewing = active_viewer_slot == Some(idx);
+                        let name_resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(&s.short_name)
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(if is_viewing { ACCENT_BLUE } else { FG_MAIN }),
+                            )
+                            .frame(false),
                         );
+                        if name_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if name_resp.on_hover_text("点击查看该模板原文").clicked() {
+                            action = Some(SlotAction::View(idx));
+                        }
+
                         ui.label(
                             RichText::new(format!("0x{:08X}", s.data_offset))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
@@ -1907,20 +2461,145 @@ fn render_slot_details_table(ui: &mut egui::Ui, slots: &[TemplateSlot]) {
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(FG_SUB),
                         );
-                        let (st_txt, st_col) = if s.short_name.contains("identity.tmpl") {
-                            ("固定保留 (网关校验)", ACCENT_GREEN)
-                        } else if s.is_stripped {
-                            ("已清空 (0 字)", FG_MUTED)
-                        } else if s.is_modified {
-                            ("已修改", ACCENT_BLUE)
-                        } else {
-                            ("官方原版", ACCENT_INDIGO)
-                        };
+                        let (st_txt, st_col) = slot_status_meta(s);
                         ui.label(RichText::new(st_txt).size(10.5).color(st_col));
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if is_viewing { "查看中" } else { "查看" })
+                                            .size(10.5)
+                                            .color(if is_viewing {
+                                                Color32::from_rgb(250, 252, 255)
+                                            } else {
+                                                ACCENT_BLUE
+                                            }),
+                                    )
+                                    .fill(if is_viewing { ACCENT_BLUE } else { BG_PANEL })
+                                    .rounding(Rounding::same(4.0))
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(SlotAction::View(idx));
+                            }
+
+                            let row_key = format!("row_{}", idx);
+                            let is_row_copied = active_copy_key == Some(row_key.as_str());
+                            let copy_target = s.preferred_copy_text();
+                            let (btn_txt, tip) = if is_row_copied {
+                                ("✔ 已复制", "已复制到剪贴板")
+                            } else if let Some((_, true)) = copy_target {
+                                (
+                                    "复制原版",
+                                    "当前槽位已清空，点击直接复制 backup/ 中的官方原版",
+                                )
+                            } else if copy_target.is_some() {
+                                ("复制", "复制该模板当前全文到剪贴板")
+                            } else {
+                                ("复制", "当前槽位为空且无 backup/ 备份")
+                            };
+
+                            if ui
+                                .add_enabled(
+                                    copy_target.is_some(),
+                                    egui::Button::new(RichText::new(btn_txt).size(10.5).color(
+                                        if is_row_copied { ACCENT_GREEN } else { FG_SUB },
+                                    ))
+                                    .fill(BG_PANEL)
+                                    .rounding(Rounding::same(4.0))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_LINE)),
+                                )
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                if let Some((text, is_stock_fallback)) = copy_target {
+                                    let desc = if is_stock_fallback {
+                                        format!("{} [官方原版]", s.short_name)
+                                    } else {
+                                        s.short_name.clone()
+                                    };
+                                    action = Some(SlotAction::Copy {
+                                        key: row_key,
+                                        text: text.to_string(),
+                                        desc,
+                                    });
+                                }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("共 {} 个模板槽位", slots.len()))
+                        .size(10.5)
+                        .color(FG_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let has_cur = slots.iter().any(|s| !s.content.is_empty());
+                    let cur_copied = active_copy_key == Some("table_all_cur");
+                    if ui
+                        .add_enabled(
+                            has_cur,
+                            egui::Button::new(
+                                RichText::new(if cur_copied {
+                                    "✔ 已复制当前全部"
+                                } else {
+                                    "复制当前全部"
+                                })
+                                .size(10.5)
+                                .color(if cur_copied { ACCENT_GREEN } else { FG_SUB }),
+                            )
+                            .fill(BG_PANEL)
+                            .rounding(Rounding::same(4.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER_LINE)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(SlotAction::Copy {
+                            key: "table_all_cur".to_string(),
+                            text: format_slots_bundle(slots, false),
+                            desc: format!("{} 当前全部模板", bin_label),
+                        });
+                    }
+
+                    if slots.iter().any(|s| s.has_distinct_stock_backup()) {
+                        let stock_copied = active_copy_key == Some("table_all_stock");
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if stock_copied {
+                                        "✔ 已复制原版全部"
+                                    } else {
+                                        "复制原版全部 (.bak)"
+                                    })
+                                    .size(10.5)
+                                    .color(ACCENT_GREEN),
+                                )
+                                .fill(BG_PANEL)
+                                .rounding(Rounding::same(4.0))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_GREEN)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(SlotAction::Copy {
+                                key: "table_all_stock".to_string(),
+                                text: format_slots_bundle(slots, true),
+                                desc: format!("{} 全部官方原版模板 (.bak)", bin_label),
+                            });
+                        }
+                    }
+                });
+            });
         });
+    action
 }
 
 fn fmt_int(n: usize) -> String {

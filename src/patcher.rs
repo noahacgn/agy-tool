@@ -125,6 +125,49 @@ pub struct TemplateSlot {
     pub is_modified: bool,
     pub preview: String,
     pub content: String,
+    /// 若存在 backup/*.bak 且能解析该槽位，保存官方原版文本，便于已修改状态下随时对照或复制原版
+    pub stock_content: Option<String>,
+}
+
+impl TemplateSlot {
+    /// 判断该槽位是否存在与当前生效文本不同的 `.bak` 原版内容。
+    pub fn has_distinct_stock_backup(&self) -> bool {
+        self.stock_content
+            .as_deref()
+            .is_some_and(|stock| stock != self.content)
+    }
+
+    /// 返回行内「一键复制」应使用的文本及是否为原版备份兜底 (`(text, is_stock_fallback)`)。
+    pub fn preferred_copy_text(&self) -> Option<(&str, bool)> {
+        if !self.content.is_empty() {
+            Some((&self.content, false))
+        } else if let Some(stock) = self.stock_content.as_deref().filter(|s| !s.is_empty()) {
+            Some((stock, true))
+        } else {
+            None
+        }
+    }
+}
+
+/// 将指定内核的非空模板槽位拼接为带路径标题的纯文本，便于一键复制到剪贴板。
+pub fn format_slots_bundle(slots: &[TemplateSlot], use_stock_backup: bool) -> String {
+    let mut out = String::new();
+    for s in slots {
+        let text = if use_stock_backup {
+            s.stock_content.as_deref().unwrap_or(s.content.as_str())
+        } else {
+            s.content.as_str()
+        };
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("=== {} ({} B) ===\n", s.short_name, text.len()));
+        out.push_str(text);
+    }
+    out
 }
 
 #[allow(dead_code)]
@@ -521,6 +564,7 @@ pub fn parse_pe_embed_templates(buf: &[u8]) -> Result<BTreeMap<String, TemplateS
                     preview_slice.replace('\n', " ")
                 },
                 content,
+                stock_content: None,
             },
         );
     }
@@ -654,6 +698,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
                                     (bak_slot.data_offset + bak_slot.data_length).min(bak_buf.len());
                                 slot.is_modified = buf[slot.data_offset..cur_end]
                                     != bak_buf[bak_slot.data_offset..bak_end];
+                                slot.stock_content = Some(bak_slot.content.clone());
                             }
                         }
                     }
@@ -1086,4 +1131,53 @@ pub fn kill_language_servers() -> Vec<String> {
         logs.push("当前无运行中的 language_server 进程".to_string());
     }
     logs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_slot(short_name: &str, content: &str, stock_content: Option<&str>) -> TemplateSlot {
+        TemplateSlot {
+            short_name: short_name.to_string(),
+            full_name: format!(
+                "google3/third_party/jetski/prompt/template_provider/templates/{}",
+                short_name
+            ),
+            entry_offset: 0,
+            data_offset: 0x1000,
+            data_length: 128,
+            active_bytes: content.len(),
+            is_stripped: content.is_empty(),
+            is_modified: stock_content.is_some_and(|s| s != content),
+            preview: String::new(),
+            content: content.to_string(),
+            stock_content: stock_content.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_slot_preferred_copy_and_bundle_formatting() {
+        let s1 = make_slot("system_prompts/identity.tmpl", "id-body", Some("id-body"));
+        let s2 = make_slot("system_prompts/plugins.tmpl", "", Some("stock-plugins"));
+        let s3 = make_slot("system_prompts/empty.tmpl", "", None);
+
+        assert!(!s1.has_distinct_stock_backup());
+        assert_eq!(s1.preferred_copy_text(), Some(("id-body", false)));
+
+        assert!(s2.has_distinct_stock_backup());
+        assert_eq!(s2.preferred_copy_text(), Some(("stock-plugins", true)));
+
+        assert!(!s3.has_distinct_stock_backup());
+        assert_eq!(s3.preferred_copy_text(), None);
+
+        let cur_bundle = format_slots_bundle(&[s1.clone(), s2.clone(), s3.clone()], false);
+        assert_eq!(cur_bundle, "=== system_prompts/identity.tmpl (7 B) ===\nid-body");
+
+        let stock_bundle = format_slots_bundle(&[s1, s2, s3], true);
+        assert_eq!(
+            stock_bundle,
+            "=== system_prompts/identity.tmpl (7 B) ===\nid-body\n\n=== system_prompts/plugins.tmpl (13 B) ===\nstock-plugins"
+        );
+    }
 }
