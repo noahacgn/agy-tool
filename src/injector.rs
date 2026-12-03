@@ -49,7 +49,59 @@ pub struct HudInspection {
     pub app_version: String,
     pub state: HudInstallState,
     pub cdp_port: Option<u16>,
+    pub show_ctx_text: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HudLiveCtxText {
+    show: bool,
+    explicit_storage: bool,
+}
+
+pub fn hud_prefs_path() -> PathBuf {
+    crate::patcher::user_home_dir()
+        .join(".gemini")
+        .join("agy-hud.json")
+}
+
+fn read_saved_hud_show_ctx_text_from(path: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("showCtxText").and_then(|x| x.as_bool())
+}
+
+fn save_hud_show_ctx_text_to(path: &Path, show: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 HUD 配置目录失败: {}", e))?;
+    }
+    let mut obj = fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("showCtxText".to_string(), Value::Bool(show));
+    }
+    let serialized = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&obj).map_err(|e| format!("序列化 HUD 配置失败: {}", e))?
+    );
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp, &serialized).map_err(|e| format!("写入 HUD 临时配置失败: {}", e))?;
+    if fs::rename(&tmp, path).is_err() {
+        fs::write(path, &serialized).map_err(|e| format!("写入 HUD 配置失败: {}", e))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+pub fn read_saved_hud_show_ctx_text() -> Option<bool> {
+    read_saved_hud_show_ctx_text_from(&hud_prefs_path())
+}
+
+fn save_hud_show_ctx_text(show: bool) -> Result<(), String> {
+    save_hud_show_ctx_text_to(&hud_prefs_path(), show)
 }
 
 pub fn antigravity_asar_path() -> PathBuf {
@@ -90,11 +142,20 @@ pub fn detect_active_cdp_port() -> Option<u16> {
 }
 
 pub fn inspect_hud_state() -> HudInspection {
+    inspect_hud_state_inner(false)
+}
+
+pub fn inspect_hud_state_synced() -> HudInspection {
+    inspect_hud_state_inner(true)
+}
+
+fn inspect_hud_state_inner(sync_pref_to_disk: bool) -> HudInspection {
     let asar_path = antigravity_asar_path();
     let bak_path = asar_backup_path();
     let legacy_adj_bak = PathBuf::from(format!("{}.bak", asar_path.display()));
     let asar_exists = asar_path.exists();
     let cdp_port = detect_active_cdp_port();
+    let show_ctx_text = resolve_hud_show_ctx_text(cdp_port, sync_pref_to_disk);
 
     if !asar_exists {
         return HudInspection {
@@ -105,6 +166,7 @@ pub fn inspect_hud_state() -> HudInspection {
             app_version: String::new(),
             state: HudInstallState::NotFound,
             cdp_port,
+            show_ctx_text,
             error: None,
         };
     }
@@ -137,6 +199,7 @@ pub fn inspect_hud_state() -> HudInspection {
                     app_version,
                     state,
                     cdp_port,
+                    show_ctx_text,
                     error: None,
                 }
             }
@@ -150,6 +213,7 @@ pub fn inspect_hud_state() -> HudInspection {
                     app_version: String::new(),
                     state: HudInstallState::Stock,
                     cdp_port,
+                    show_ctx_text,
                     error: Some(e),
                 }
             }
@@ -164,6 +228,7 @@ pub fn inspect_hud_state() -> HudInspection {
                 app_version: String::new(),
                 state: HudInstallState::Stock,
                 cdp_port,
+                show_ctx_text,
                 error: Some(format!("读取 app.asar 失败: {}", e)),
             }
         }
@@ -559,6 +624,10 @@ fn fetch_cdp_targets(port: u16) -> Result<Vec<Value>, String> {
 fn eval_js_on_ws(ws_url: &str, expression: &str) -> Result<Value, String> {
     let (mut socket, _resp) =
         tungstenite::connect(ws_url).map_err(|e| format!("WebSocket 连接失败: {}", e))?;
+    if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(1200)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_millis(1200)));
+    }
 
     let payload = json!({
         "id": 1,
@@ -634,12 +703,104 @@ pub fn set_hud_context_cap_via_cdp(mode: ContextMode) -> Result<usize, String> {
     Ok(updated)
 }
 
+const READ_SHOW_CTX_TEXT_JS: &str = r#"(() => {
+    try {
+        const snap = globalThis.__AGY_HUD__?.snapshot?.();
+        const raw = localStorage.getItem('agy-hud-show-ctx-text');
+        const hasStorage = raw === '1' || raw === '0';
+        const fromStorage = raw === '1' ? true : raw === '0' ? false : null;
+        if (snap && typeof snap.showCtxText === 'boolean') {
+            return {
+                mounted: true,
+                explicitStorage: hasStorage,
+                show: hasStorage ? fromStorage : snap.showCtxText
+            };
+        }
+        if (hasStorage) {
+            return { mounted: false, explicitStorage: true, show: fromStorage };
+        }
+        return null;
+    } catch {
+        return null;
+    }
+})()"#;
+
+fn parse_live_ctx_text_result(resp: &Value) -> Option<(bool, HudLiveCtxText)> {
+    let val = resp.pointer("/result/result/value")?;
+    let show = val.get("show").and_then(|x| x.as_bool())?;
+    let mounted = val.get("mounted").and_then(|x| x.as_bool()).unwrap_or(false);
+    let explicit_storage = val
+        .get("explicitStorage")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    Some((
+        mounted,
+        HudLiveCtxText {
+            show,
+            explicit_storage,
+        },
+    ))
+}
+
+fn read_hud_ctx_text_via_cdp_on_port(port: u16) -> Option<HudLiveCtxText> {
+    let targets = fetch_cdp_targets(port).ok()?;
+    let mut fallback = None;
+    for t in targets {
+        let is_page = t.get("type").and_then(|v| v.as_str()) == Some("page");
+        let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if is_page && url.starts_with("https://127.0.0.1:") {
+            if let Ok(resp) = eval_js_on_ws(ws_url, READ_SHOW_CTX_TEXT_JS) {
+                if let Some((mounted, live)) = parse_live_ctx_text_result(&resp) {
+                    if mounted {
+                        return Some(live);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(live);
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn resolve_hud_show_ctx_text(cdp_port: Option<u16>, sync_disk: bool) -> bool {
+    if let Some(port) = cdp_port {
+        if let Some(live) = read_hud_ctx_text_via_cdp_on_port(port) {
+            if sync_disk
+                && live.explicit_storage
+                && read_saved_hud_show_ctx_text() != Some(live.show)
+            {
+                let _ = save_hud_show_ctx_text(live.show);
+            }
+            return live.show;
+        }
+    }
+    read_saved_hud_show_ctx_text().unwrap_or(false)
+}
+
+pub fn sync_hud_show_ctx_text(cdp_port: Option<u16>) -> bool {
+    resolve_hud_show_ctx_text(cdp_port, true)
+}
+
 pub fn hot_inject_via_cdp() -> Result<usize, String> {
     let port = detect_active_cdp_port().ok_or("未检测到运行中的 DevToolsActivePort")?;
     let targets = fetch_cdp_targets(port)?;
     let cap = detect_configured_ctx_cap();
+    let show_seed = match read_saved_hud_show_ctx_text() {
+        Some(true) => {
+            "if (localStorage.getItem('agy-hud-show-ctx-text') === null) localStorage.setItem('agy-hud-show-ctx-text', '1');"
+        }
+        Some(false) => {
+            "if (localStorage.getItem('agy-hud-show-ctx-text') === null) localStorage.setItem('agy-hud-show-ctx-text', '0');"
+        }
+        None => "",
+    };
     let payload_js = format!(
-        "(() => {{ try {{ if ({cap} > 0) localStorage.setItem('agy-hud-ctx-cap', '{cap}'); else localStorage.removeItem('agy-hud-ctx-cap'); }} catch {{}} }})();\n{}",
+        "(() => {{ try {{ if ({cap} > 0) localStorage.setItem('agy-hud-ctx-cap', '{cap}'); else localStorage.removeItem('agy-hud-ctx-cap'); {show_seed} }} catch {{}} }})();\n{}",
         AGY_HUD_JS
     );
     let mut injected = 0usize;
@@ -659,7 +820,7 @@ pub fn hot_inject_via_cdp() -> Result<usize, String> {
     Ok(injected)
 }
 
-pub fn set_hud_ctx_text_via_cdp(show: bool) -> Result<usize, String> {
+fn set_hud_ctx_text_via_cdp(show: bool) -> Result<usize, String> {
     let port = detect_active_cdp_port().ok_or("未检测到运行中的 DevToolsActivePort")?;
     let targets = fetch_cdp_targets(port)?;
     let mut updated = 0usize;
@@ -681,6 +842,12 @@ pub fn set_hud_ctx_text_via_cdp(show: bool) -> Result<usize, String> {
         }
     }
     Ok(updated)
+}
+
+pub fn apply_hud_show_ctx_text(show: bool) -> (Result<(), String>, Result<usize, String>) {
+    let save_res = save_hud_show_ctx_text(show);
+    let cdp_res = set_hud_ctx_text_via_cdp(show);
+    (save_res, cdp_res)
 }
 
 pub fn hot_remove_via_cdp() -> Result<usize, String> {
@@ -802,5 +969,67 @@ mod tests {
         let restored_utils =
             String::from_utf8(cleaned_arch.extract_file("dist/utils.js").unwrap()).unwrap();
         assert_eq!(restored_utils, clean_utils);
+    }
+
+    #[test]
+    fn hud_pref_roundtrip_preserves_other_fields() {
+        let dir = std::env::temp_dir().join(format!("agy_hud_pref_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("agy-hud.json");
+
+        assert_eq!(read_saved_hud_show_ctx_text_from(&path), None);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{\"customFlag\":42}\n").unwrap();
+        save_hud_show_ctx_text_to(&path, true).expect("保存 true 失败");
+        assert_eq!(read_saved_hud_show_ctx_text_from(&path), Some(true));
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw.get("customFlag").and_then(|v| v.as_i64()), Some(42));
+        assert_eq!(raw.get("showCtxText").and_then(|v| v.as_bool()), Some(true));
+
+        save_hud_show_ctx_text_to(&path, false).expect("保存 false 失败");
+        assert_eq!(read_saved_hud_show_ctx_text_from(&path), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_live_ctx_text_cdp_payload() {
+        let mounted_resp = json!({
+            "id": 1,
+            "result": {
+                "result": {
+                    "type": "object",
+                    "value": {
+                        "mounted": true,
+                        "explicitStorage": true,
+                        "show": true
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_live_ctx_text_result(&mounted_resp),
+            Some((
+                true,
+                HudLiveCtxText {
+                    show: true,
+                    explicit_storage: true
+                }
+            ))
+        );
+
+        let null_resp = json!({
+            "id": 1,
+            "result": {
+                "result": {
+                    "type": "object",
+                    "subtype": "null",
+                    "value": null
+                }
+            }
+        });
+        assert_eq!(parse_live_ctx_text_result(&null_resp), None);
     }
 }

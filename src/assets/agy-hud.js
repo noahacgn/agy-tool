@@ -30,6 +30,12 @@
     } catch {}
   }
 
+  function notifyMainShowTextPref(val) {
+    try {
+      console.debug('__AGY_HUD_PREF__:' + JSON.stringify({ showCtxText: !!val }));
+    } catch {}
+  }
+
   function loadOverrideCap() {
     try {
       const v = Number(localStorage.getItem(STORAGE_KEY_CTX_CAP) || 0);
@@ -1488,6 +1494,7 @@
     e.stopPropagation();
     state.showCtxText = !state.showCtxText;
     saveShowTextPref(state.showCtxText);
+    notifyMainShowTextPref(state.showCtxText);
     render();
     requestAnimationFrame(() => positionPopover());
   });
@@ -1508,10 +1515,31 @@
     if (e.key === 'Escape' && state.popoverOpen) setPopoverOpen(false);
   };
   const onWinResize = () => repositionActiveOverlays();
+  const onStorage = (e) => {
+    if (!e || e.key === STORAGE_KEY_SHOW_TEXT) {
+      const next = loadShowTextPref();
+      if (state.showCtxText !== next) {
+        state.showCtxText = next;
+        render();
+        if (state.popoverOpen) requestAnimationFrame(() => positionPopover());
+      }
+    } else if (e.key === STORAGE_KEY_CTX_CAP) {
+      const nextCap = loadOverrideCap();
+      if (state.overrideCap !== nextCap) {
+        state.overrideCap = nextCap;
+        state.ctx.max = defaultMaxCap();
+        if (state.ctx.used != null) {
+          state.ctx.pct = Math.min(100, Math.max(0, (state.ctx.used / state.ctx.max) * 100));
+        }
+        render();
+      }
+    }
+  };
 
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onKeyDown);
   window.addEventListener('resize', onWinResize);
+  window.addEventListener('storage', onStorage);
 
   // 9. DOM 自愈与轮询
   let rafId = 0;
@@ -1585,6 +1613,7 @@
       state.showCtxText = !!show;
       saveShowTextPref(state.showCtxText);
       render();
+      if (state.popoverOpen) requestAnimationFrame(() => positionPopover());
     },
     setContextCap: (cap) => {
       const v = Number(cap || 0);
@@ -1616,6 +1645,7 @@
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onWinResize);
+      window.removeEventListener('storage', onStorage);
       if (window.fetch?.__origFetch) {
         window.fetch = window.fetch.__origFetch;
       }

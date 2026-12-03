@@ -99,6 +99,14 @@ fn print_cli_status() {
             .map(|p| format!("127.0.0.1:{} (在线)", p))
             .unwrap_or_else(|| "未检测到活动端口".to_string())
     );
+    println!(
+        "  圆圈旁常驻数值: {}",
+        if hud.show_ctx_text {
+            "开启"
+        } else {
+            "关闭 (仅显示圆圈)"
+        }
+    );
     println!();
 }
 

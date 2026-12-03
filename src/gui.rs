@@ -1,6 +1,7 @@
 use crate::injector::{
-    detect_active_cdp_port, hot_inject_via_cdp, hot_remove_via_cdp, inspect_hud_state,
-    install_composer_hud, restore_stock_asar, set_hud_ctx_text_via_cdp, HudInspection,
+    antigravity_asar_path, apply_hud_show_ctx_text, detect_active_cdp_port, hot_inject_via_cdp,
+    hot_remove_via_cdp, inspect_hud_state, inspect_hud_state_synced, install_composer_hud,
+    read_saved_hud_show_ctx_text, restore_stock_asar, sync_hud_show_ctx_text, HudInspection,
     HudInstallState,
 };
 use crate::patcher::{
@@ -61,10 +62,16 @@ pub enum WorkerEvent {
         perm_opt: PermissionOptimization,
         node: NodeDetection,
         init_select: bool,
+        ctx_text_rev: u64,
     },
     LightTick {
         proc_status: ProcessStatus,
         cdp_port: Option<u16>,
+        hud_show_ctx_text: bool,
+        ctx_text_rev: u64,
+    },
+    HudCtxTextApplied {
+        rev: u64,
     },
     TaskFinished,
 }
@@ -107,6 +114,9 @@ pub struct AgyToolApp {
     pub viewing_slot: Option<SlotViewerState>,
     copy_feedback: Option<(String, Instant)>,
     pub hud_show_ctx_text: bool,
+    hud_ctx_text_rev: u64,
+    hud_ctx_text_updating: bool,
+    hud_ctx_text_queued: Option<(u64, bool)>,
     pub logs: Vec<String>,
     pub busy: bool,
     pub busy_label: String,
@@ -116,6 +126,7 @@ pub struct AgyToolApp {
     rx: Receiver<WorkerEvent>,
     last_proc_poll: Instant,
     tick_in_flight: bool,
+    was_focused: bool,
 }
 
 impl AgyToolApp {
@@ -124,6 +135,7 @@ impl AgyToolApp {
         setup_daylight_visuals(&cc.egui_ctx);
 
         let (tx, rx) = mpsc::channel();
+        let initial_show_ctx_text = read_saved_hud_show_ctx_text().unwrap_or(false);
         let placeholder_hud = HudInspection {
             asar_path: local_appdata_dir()
                 .join("Programs")
@@ -136,6 +148,7 @@ impl AgyToolApp {
             app_version: "扫描中…".to_string(),
             state: HudInstallState::Stock,
             cdp_port: None,
+            show_ctx_text: initial_show_ctx_text,
             error: None,
         };
 
@@ -159,7 +172,10 @@ impl AgyToolApp {
             show_slot_table: false,
             viewing_slot: None,
             copy_feedback: None,
-            hud_show_ctx_text: false,
+            hud_show_ctx_text: initial_show_ctx_text,
+            hud_ctx_text_rev: 0,
+            hud_ctx_text_updating: false,
+            hud_ctx_text_queued: None,
             logs: Vec::new(),
             busy: true,
             busy_label: "正在后台扫描合规插件与本机环境…".to_string(),
@@ -169,6 +185,7 @@ impl AgyToolApp {
             rx,
             last_proc_poll: Instant::now(),
             tick_in_flight: false,
+            was_focused: true,
         };
 
         if is_dump {
@@ -179,7 +196,17 @@ impl AgyToolApp {
             let node = detect_node();
             let plugins = inspect_all_plugins(&node);
             let perm_opt = inspect_permission_optimization();
-            app.apply_full_state(binaries, presets, hud, proc_status, plugins, perm_opt, node, true);
+            app.apply_full_state(
+                binaries,
+                presets,
+                hud,
+                proc_status,
+                plugins,
+                perm_opt,
+                node,
+                true,
+                0,
+            );
             app.busy = false;
             app.busy_label.clear();
             app.append_log("已扫描 Antigravity 合规插件目录、Node.js 与内核状态。");
@@ -201,6 +228,7 @@ impl AgyToolApp {
         perm_opt: PermissionOptimization,
         node: NodeDetection,
         init_select: bool,
+        ctx_text_rev: u64,
     ) {
         if init_select {
             if let Some((idx, b)) = binaries.iter().enumerate().find(|(_, b)| b.exists) {
@@ -235,6 +263,9 @@ impl AgyToolApp {
             if !valid {
                 self.viewing_slot = None;
             }
+        }
+        if !self.hud_ctx_text_updating && ctx_text_rev == self.hud_ctx_text_rev {
+            self.hud_show_ctx_text = hud.show_ctx_text;
         }
         self.binaries = binaries;
         self.presets = presets;
@@ -291,10 +322,11 @@ impl AgyToolApp {
         self.busy = true;
         self.busy_label = "正在后台刷新状态…".to_string();
         let tx = self.tx.clone();
+        let ctx_text_rev = self.hud_ctx_text_rev;
         std::thread::spawn(move || {
             let binaries = inspect_all_binaries();
             let presets = discover_presets();
-            let hud = inspect_hud_state();
+            let hud = inspect_hud_state_synced();
             let proc_status = check_running_processes();
             let node = detect_node();
             let plugins = inspect_all_plugins(&node);
@@ -308,6 +340,7 @@ impl AgyToolApp {
                 perm_opt,
                 node,
                 init_select,
+                ctx_text_rev,
             });
             if init_select {
                 let _ = tx.send(WorkerEvent::Log(
@@ -326,13 +359,44 @@ impl AgyToolApp {
         self.tick_in_flight = true;
         self.last_proc_poll = Instant::now();
         let tx = self.tx.clone();
+        let ctx_text_rev = self.hud_ctx_text_rev;
         std::thread::spawn(move || {
             let proc_status = check_running_processes();
             let cdp_port = detect_active_cdp_port();
+            let hud_show_ctx_text = sync_hud_show_ctx_text(cdp_port);
             let _ = tx.send(WorkerEvent::LightTick {
                 proc_status,
                 cdp_port,
+                hud_show_ctx_text,
+                ctx_text_rev,
             });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn spawn_apply_hud_ctx_text(&mut self, egui_ctx: egui::Context, rev: u64, show: bool) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (save_res, cdp_res) = apply_hud_show_ctx_text(show);
+            if let Err(e) = save_res {
+                let _ = tx.send(WorkerEvent::Log(format!("[警告] 保存 HUD 偏好失败: {}", e)));
+            }
+            let state_label = if show { "开启" } else { "关闭 (仅显示圆圈)" };
+            match cdp_res {
+                Ok(n) if n > 0 => {
+                    let _ = tx.send(WorkerEvent::Log(format!(
+                        "✔ 已切换圆圈旁上下文数值显示: {}（已保存并同步 {} 个窗口）",
+                        state_label, n
+                    )));
+                }
+                _ => {
+                    let _ = tx.send(WorkerEvent::Log(format!(
+                        "✔ 已保存圆圈旁上下文数值显示: {}（将在客户端启动或刷新后生效）",
+                        state_label
+                    )));
+                }
+            }
+            let _ = tx.send(WorkerEvent::HudCtxTextApplied { rev });
             egui_ctx.request_repaint();
         });
     }
@@ -347,11 +411,12 @@ impl AgyToolApp {
         self.busy = true;
         self.busy_label = label.to_string();
         let tx = self.tx.clone();
+        let ctx_text_rev = self.hud_ctx_text_rev;
         std::thread::spawn(move || {
             job(&tx);
             let binaries = inspect_all_binaries();
             let presets = discover_presets();
-            let hud = inspect_hud_state();
+            let hud = inspect_hud_state_synced();
             let proc_status = check_running_processes();
             let node = detect_node();
             let plugins = inspect_all_plugins(&node);
@@ -365,6 +430,7 @@ impl AgyToolApp {
                 perm_opt,
                 node,
                 init_select: false,
+                ctx_text_rev,
             });
             let _ = tx.send(WorkerEvent::TaskFinished);
             egui_ctx.request_repaint();
@@ -465,7 +531,7 @@ impl AgyToolApp {
                     let _ = tx.send(WorkerEvent::Log(format!("[错误] 内核修改失败: {}", e)));
                 }
             }
-            if inspect_hud_state().asar_exists {
+            if antigravity_asar_path().exists() {
                 match install_composer_hud() {
                     Ok(lines) => {
                         for l in lines {
@@ -501,7 +567,7 @@ impl AgyToolApp {
                     let _ = tx.send(WorkerEvent::Log(format!("[错误] 还原失败: {}", e)));
                 }
             }
-            if inspect_hud_state().asar_exists {
+            if antigravity_asar_path().exists() {
                 match restore_stock_asar() {
                     Ok(lines) => {
                         for l in lines {
@@ -568,6 +634,7 @@ impl eframe::App for AgyToolApp {
                     perm_opt,
                     node,
                     init_select,
+                    ctx_text_rev,
                 } => {
                     self.apply_full_state(
                         binaries,
@@ -578,15 +645,29 @@ impl eframe::App for AgyToolApp {
                         perm_opt,
                         node,
                         init_select,
+                        ctx_text_rev,
                     );
                 }
                 WorkerEvent::LightTick {
                     proc_status,
                     cdp_port,
+                    hud_show_ctx_text,
+                    ctx_text_rev,
                 } => {
                     self.proc_status = proc_status;
                     self.hud.cdp_port = cdp_port;
+                    if !self.hud_ctx_text_updating && ctx_text_rev == self.hud_ctx_text_rev {
+                        self.hud_show_ctx_text = hud_show_ctx_text;
+                        self.hud.show_ctx_text = hud_show_ctx_text;
+                    }
                     self.tick_in_flight = false;
+                }
+                WorkerEvent::HudCtxTextApplied { rev } => {
+                    if let Some((q_rev, q_show)) = self.hud_ctx_text_queued.take() {
+                        self.spawn_apply_hud_ctx_text(ctx.clone(), q_rev, q_show);
+                    } else if rev == self.hud_ctx_text_rev {
+                        self.hud_ctx_text_updating = false;
+                    }
                 }
                 WorkerEvent::TaskFinished => {
                     self.busy = false;
@@ -613,10 +694,19 @@ impl eframe::App for AgyToolApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint();
-        }
+        } else {
+            let focused = ctx.input(|i| i.focused);
+            let regained_focus = focused && !self.was_focused;
+            self.was_focused = focused;
 
-        if self.last_proc_poll.elapsed() > Duration::from_secs(4) {
-            self.spawn_light_tick(ctx.clone());
+            let poll_interval = Duration::from_secs(4);
+            if regained_focus || self.last_proc_poll.elapsed() >= poll_interval {
+                self.spawn_light_tick(ctx.clone());
+            }
+            let next_wait = poll_interval
+                .saturating_sub(self.last_proc_poll.elapsed())
+                .max(Duration::from_millis(250));
+            ctx.request_repaint_after(next_wait);
         }
 
         if let Some((_, until)) = &self.copy_feedback {
@@ -1694,29 +1784,23 @@ impl AgyToolApp {
             if ui
                 .checkbox(
                     &mut self.hud_show_ctx_text,
-                    RichText::new("默认在圆圈旁显示上下文数值")
+                    RichText::new("在圆圈旁常驻显示上下文数值")
                         .size(11.0)
                         .color(FG_MAIN),
                 )
+                .on_hover_text("与客户端状态栏浮层中的「常驻文字」开关双向同步，并自动保存配置")
                 .changed()
             {
+                self.hud_ctx_text_rev = self.hud_ctx_text_rev.wrapping_add(1);
+                let rev = self.hud_ctx_text_rev;
                 let show = self.hud_show_ctx_text;
-                let tx = self.tx.clone();
-                std::thread::spawn(move || {
-                    match set_hud_ctx_text_via_cdp(show) {
-                        Ok(n) if n > 0 => {
-                            let _ = tx.send(WorkerEvent::Log(format!(
-                                "已切换圆圈旁上下文数值显示: {}",
-                                if show { "开启" } else { "关闭 (仅显示圆圈)" }
-                            )));
-                        }
-                        _ => {
-                            let _ = tx.send(WorkerEvent::Log(
-                                "设置已保存，将在客户端连接后生效。".to_string(),
-                            ));
-                        }
-                    }
-                });
+                self.hud.show_ctx_text = show;
+                if self.hud_ctx_text_updating {
+                    self.hud_ctx_text_queued = Some((rev, show));
+                } else {
+                    self.hud_ctx_text_updating = true;
+                    self.spawn_apply_hud_ctx_text(egui_ctx.clone(), rev, show);
+                }
             }
 
             ui.add_space(3.0);
