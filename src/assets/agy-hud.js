@@ -47,31 +47,21 @@
     } catch {}
   }
 
-  const state = {
-    disposed: false,
-    cascadeId: null,
-    baselineId: null,
-    isBaseline: false,
-    showCtxText: loadShowTextPref(), // 默认 false：仅显示圆圈，不显示上下文数值文字
-    overrideCap: loadOverrideCap(),  // 由 agy-tool 注入/解锁时同步的物理窗口上限 (512000 / 983040)
-    popoverOpen: false,
-    hoverTarget: null, // 'ctx' | 'tps' | null
-    expandedGroups: { 'System Prompt': true, 'Tools': false, 'Chat Messages': false },
-    inFlight: false,
-    inFlightSince: 0,
-    lastPollAt: 0,
-    pollBusy: false,
-    ctx: {
+  function createEmptyCtx(maxCap) {
+    return {
       used: null,
-      max: 256000,
+      max: maxCap,
       pct: null,
       groups: [],
       exceeded: false,
       retryError: null,
       retryCount: 0,
       retryWaitSec: null,
-    },
-    speed: {
+    };
+  }
+
+  function createEmptySpeed() {
+    return {
       overallTps: null,
       streamTps: null,
       ttftSec: null,
@@ -87,8 +77,67 @@
       responseModel: '',
       routedMismatch: false,
       fromPreviousTurn: false,
-    },
+    };
+  }
+
+  const initialOverrideCap = loadOverrideCap();
+  const state = {
+    disposed: false,
+    cascadeId: null,
+    showCtxText: loadShowTextPref(), // 默认 false：仅显示圆圈，不显示上下文数值文字
+    overrideCap: initialOverrideCap, // 由 agy-tool 注入/解锁时同步的物理窗口上限 (512000 / 983040)
+    popoverOpen: false,
+    hoverTarget: null, // 'ctx' | 'tps' | null
+    expandedGroups: { 'System Prompt': true, 'Tools': false, 'Chat Messages': false },
+    inFlight: false,
+    inFlightSince: 0,
+    lastPollAt: 0,
+    pollBusy: false,
+    ctx: createEmptyCtx(initialOverrideCap > 0 ? initialOverrideCap : 256000),
+    speed: createEmptySpeed(),
   };
+
+  function defaultMaxCap() {
+    return state.overrideCap > 0 ? state.overrideCap : 256000;
+  }
+
+  function resetSessionMetrics({ keepInFlight = false } = {}) {
+    state.ctx = createEmptyCtx(defaultMaxCap());
+    state.speed = createEmptySpeed();
+    if (!keepInFlight) {
+      state.inFlight = false;
+      state.inFlightSince = 0;
+    }
+    state.lastPollAt = 0;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function classifyGroup(g) {
+    const type = String(g?.type || '').toUpperCase();
+    const source = String(g?.source || '').toUpperCase();
+    const name = String(g?.name || '');
+    if (type === 'TOKEN_TYPE_TOOLS' || /Tool/i.test(name)) return 'tools';
+    if (
+      source === 'TOKEN_SOURCE_SYSTEM' ||
+      type === 'TOKEN_TYPE_SYSTEM_PROMPT' ||
+      type === 'TOKEN_TYPE_SUBAGENTS' ||
+      type === 'TOKEN_TYPE_SKILLS' ||
+      type === 'TOKEN_TYPE_PLUGINS' ||
+      type === 'TOKEN_TYPE_RULES' ||
+      /System|Subagent|Skill|Plugin|Rule/i.test(name)
+    ) {
+      return 'sys';
+    }
+    return 'chat';
+  }
 
   function fmtNum(n) {
     if (n == null || !Number.isFinite(Number(n))) return '—';
@@ -360,6 +409,10 @@
       background: rgba(52, 211, 153, 0.15);
       color: var(--hud-chat);
     }
+    .badge-tag[data-tone="muted"] {
+      background: rgba(161, 161, 170, 0.14);
+      color: var(--hud-fg);
+    }
     .hdr-actions {
       display: flex;
       align-items: center;
@@ -438,7 +491,12 @@
       flex-direction: column;
       gap: 4px;
       margin-bottom: 8px;
+      max-height: 280px;
+      overflow-y: auto;
+      padding-right: 1px;
     }
+    .groups-box::-webkit-scrollbar { width: 3px; }
+    .groups-box::-webkit-scrollbar-thumb { background: var(--hud-divider); border-radius: 2px; }
     .grp-card {
       border: 1px solid var(--hud-border);
       border-radius: 6px;
@@ -863,6 +921,8 @@
         : null;
       state.ctx.groups = rawGroups.map((g) => ({
         name: g.name || 'Other',
+        type: g.type || '',
+        source: g.source || '',
         numTokens: Number(g.numTokens || 0),
         children: Array.isArray(g.children)
           ? g.children
@@ -871,6 +931,8 @@
               .sort((a, b) => b.numTokens - a.numTokens)
           : [],
       }));
+    } else {
+      state.ctx = createEmptyCtx(defaultMaxCap());
     }
 
     const retries = tailRow?.chatModel?.retryInfos;
@@ -991,25 +1053,32 @@
     const total = state.ctx.used || 1;
 
     if (!groups.length) {
-      box.innerHTML = `<div style="font-size:10px;color:var(--hud-fg);padding:4px;">等待会话同步…</div>`;
+      const emptyMsg = !state.cascadeId
+        ? '新会话尚未开始，发送首条消息后统计真实上下文'
+        : state.inFlight
+        ? '正在生成首轮响应，等待上下文明细…'
+        : state.lastPollAt > 0
+        ? '当前会话尚无上下文记录，发送消息后自动更新'
+        : '正在同步当前会话…';
+      box.innerHTML = `<div style="font-size:10px;color:var(--hud-fg);padding:4px;">${emptyMsg}</div>`;
       return;
     }
 
-    box.innerHTML = groups.map((g) => {
-      const isSys = /System/i.test(g.name);
-      const isTools = /Tool/i.test(g.name);
-      const dotCls = isSys ? 'dot-sys' : isTools ? 'dot-tools' : 'dot-chat';
-      const labelCn = isSys ? 'System Prompt' : isTools ? 'Native Tools' : 'Chat Messages';
+    box.innerHTML = groups.map((g, idx) => {
+      const bucket = classifyGroup(g);
+      const dotCls = bucket === 'sys' ? 'dot-sys' : bucket === 'tools' ? 'dot-tools' : 'dot-chat';
+      const label = escapeHtml(g.name || 'Other');
       const pct = Math.min(100, Math.max(0, (g.numTokens / total) * 100)).toFixed(1);
-      const expanded = !!state.expandedGroups[g.name];
-      const arrow = expanded ? '▾' : '▸';
+      const hasChildren = g.children.length > 0;
+      const expanded = hasChildren && !!state.expandedGroups[g.name];
+      const arrow = hasChildren ? (expanded ? '▾' : '▸') : '';
 
-      const childrenHtml = expanded && g.children.length
+      const childrenHtml = expanded
         ? `<div class="grp-children">${g.children
             .slice(0, 16)
             .map(
               (c) => `<div class="child-row">
-                <span class="child-name">${c.name.replace(/[<>&]/g, '')}</span>
+                <span class="child-name">${escapeHtml(c.name)}</span>
                 <span class="child-val">${fmtNum(c.numTokens)}</span>
               </div>`
             )
@@ -1017,14 +1086,14 @@
         : '';
 
       return `<div class="grp-card">
-        <button type="button" class="grp-hdr" data-grp="${g.name}">
+        <button type="button" class="grp-hdr" data-grp-idx="${idx}">
           <span class="grp-left">
             <span class="dot ${dotCls}"></span>
-            <span>${labelCn}</span>
+            <span>${label}</span>
           </span>
           <span class="grp-right">
             <span>${fmtNum(g.numTokens)} (${pct}%)</span>
-            <span>${arrow}</span>
+            ${arrow ? `<span>${arrow}</span>` : ''}
           </span>
         </button>
         ${childrenHtml}
@@ -1034,10 +1103,12 @@
     for (const btn of box.querySelectorAll('.grp-hdr')) {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const name = btn.getAttribute('data-grp');
-        if (name) {
-          state.expandedGroups[name] = !state.expandedGroups[name];
+        const idx = Number(btn.getAttribute('data-grp-idx'));
+        const grp = Number.isInteger(idx) ? groups[idx] : null;
+        if (grp && grp.children.length > 0) {
+          state.expandedGroups[grp.name] = !state.expandedGroups[grp.name];
           renderGroupsDom();
+          requestAnimationFrame(() => positionPopover());
         }
       });
     }
@@ -1055,6 +1126,7 @@
     }
     const { used, max, pct, groups, exceeded, retryError, retryCount, retryWaitSec } = state.ctx;
     const sp = state.speed;
+    const isEmptySession = !state.cascadeId || (used == null && state.lastPollAt > 0);
 
     let level = 'normal';
     if (exceeded || (pct != null && pct >= 90)) level = 'danger';
@@ -1069,7 +1141,7 @@
         const arc = Math.max(1.8, (Math.min(100, pct) / 100) * RING_C);
         ringFill.setAttribute('stroke-dasharray', `${arc.toFixed(2)} ${RING_C.toFixed(2)}`);
       } else {
-        ringFill.setAttribute('stroke-dasharray', `2.0 ${RING_C.toFixed(2)}`);
+        ringFill.setAttribute('stroke-dasharray', `0 ${RING_C.toFixed(2)}`);
       }
     }
 
@@ -1081,7 +1153,7 @@
       inlineText.hidden = false;
       inlineText.textContent = used != null
         ? `${fmtShort(used)} (${pct != null ? (pct < 10 ? pct.toFixed(1) : Math.round(pct)) + '%' : '--'})`
-        : '--';
+        : (isEmptySession ? '0 (0%)' : '--');
       toggleBtn.textContent = '常驻文字: 开';
       toggleBtn.setAttribute('data-on', 'true');
     } else {
@@ -1154,9 +1226,12 @@
     } else if (state.inFlight) {
       stateBadge.textContent = '生成中';
       stateBadge.setAttribute('data-tone', 'normal');
-    } else if (state.isBaseline) {
-      stateBadge.textContent = '基准';
-      stateBadge.setAttribute('data-tone', 'good');
+    } else if (!state.cascadeId) {
+      stateBadge.textContent = '新会话';
+      stateBadge.setAttribute('data-tone', 'muted');
+    } else if (used == null) {
+      stateBadge.textContent = state.lastPollAt > 0 ? '待开始' : '同步中';
+      stateBadge.setAttribute('data-tone', 'muted');
     } else {
       stateBadge.textContent = pct != null && pct >= 80 ? '偏高' : '正常';
       stateBadge.setAttribute('data-tone', pct != null && pct >= 80 ? 'warn' : 'good');
@@ -1171,13 +1246,21 @@
       alertEl.hidden = true;
     }
 
-    $('pop-ctx-used').textContent = used != null ? `${fmtNum(used)}` : '—';
-    $('pop-ctx-max').textContent = ` / ${fmtNum(max)} (${pct != null ? pct.toFixed(1) + '%' : '—'})`;
-    $('pop-ctx-remain').textContent = used != null ? `余 ${fmtShort(Math.max(0, max - used))}` : '余 —';
+    $('pop-ctx-used').textContent = used != null ? `${fmtNum(used)}` : (isEmptySession ? '0' : '—');
+    $('pop-ctx-max').textContent = ` / ${fmtNum(max)} (${pct != null ? pct.toFixed(1) + '%' : (isEmptySession ? '0.0%' : '—')})`;
+    $('pop-ctx-remain').textContent = used != null
+      ? `余 ${fmtShort(Math.max(0, max - used))}`
+      : (isEmptySession ? `余 ${fmtShort(max)}` : '余 —');
 
-    const sysG = groups.find((g) => /System/i.test(g.name))?.numTokens || 0;
-    const toolG = groups.find((g) => /Tool/i.test(g.name))?.numTokens || 0;
-    const chatG = groups.find((g) => /Chat/i.test(g.name))?.numTokens || 0;
+    let sysG = 0;
+    let toolG = 0;
+    let chatG = 0;
+    for (const g of groups) {
+      const bucket = classifyGroup(g);
+      if (bucket === 'tools') toolG += g.numTokens;
+      else if (bucket === 'sys') sysG += g.numTokens;
+      else chatG += g.numTokens;
+    }
     const denom = Math.max(used || 0, sysG + toolG + chatG, 1);
     $('bar-sys').style.width = `${Math.min(100, (sysG / denom) * 100).toFixed(1)}%`;
     $('bar-tools').style.width = `${Math.min(100, (toolG / denom) * 100).toFixed(1)}%`;
@@ -1187,10 +1270,10 @@
 
     $('pop-turn-tag').textContent = state.inFlight
       ? '生成中…'
+      : sp.overallTps == null && sp.outputTokens == null
+      ? '待开始'
       : sp.fromPreviousTurn
       ? '上轮记录'
-      : state.isBaseline
-      ? '最近会话'
       : '本轮实测';
 
     $('cell-overall-tps').textContent = sp.overallTps != null ? `${sp.overallTps}` : '—';
@@ -1206,9 +1289,12 @@
     const ftrModel = $('ftr-model');
     const actualId = sp.responseModel || '未获取';
     const routeHtml = sp.routedMismatch ? `<span class="routed-tag">已路由</span>` : '';
-    ftrModel.innerHTML = `<span>model id:</span><span class="ftr-model-id" data-routed="${sp.routedMismatch ? 'true' : 'false'}">${actualId.replace(/[<>&]/g, '')}</span>${routeHtml}`;
+    ftrModel.innerHTML = `<span>model id:</span><span class="ftr-model-id" data-routed="${sp.routedMismatch ? 'true' : 'false'}">${escapeHtml(actualId)}</span>${routeHtml}`;
     ftrModel.title = `请求模型: ${sp.modelName || '—'} (${sp.reqModelEnum || '—'})\n真实返回 model id: ${actualId}`;
-    $('ftr-time').textContent = state.lastPollAt ? new Date(state.lastPollAt).toLocaleTimeString() : '—';
+    const hasSessionMetrics = Boolean(state.cascadeId) && (used != null || sp.overallTps != null || Boolean(sp.responseModel));
+    $('ftr-time').textContent = hasSessionMetrics && state.lastPollAt
+      ? new Date(state.lastPollAt).toLocaleTimeString()
+      : '—';
   }
 
   // 6. RPC 数据拉取
@@ -1237,46 +1323,42 @@
     if (state.disposed || state.pollBusy) return;
     const routeId = detectRouteCascadeId();
     if (routeId) {
-      state.cascadeId = routeId;
-      state.isBaseline = false;
+      if (state.cascadeId !== routeId) {
+        state.cascadeId = routeId;
+        resetSessionMetrics();
+      }
+    } else if (!state.inFlight) {
+      if (state.cascadeId !== null || state.ctx.used != null || state.speed.overallTps != null) {
+        state.cascadeId = null;
+        resetSessionMetrics();
+      }
+      render();
+      return;
     }
 
-    let targetId = state.cascadeId || state.baselineId;
+    const targetId = state.cascadeId;
+    if (!targetId) {
+      render();
+      return;
+    }
+
     state.pollBusy = true;
 
     try {
-      if (!targetId) {
-        const all = await rpcPost('GetAllCascadeTrajectories', {});
-        const summaries = all?.trajectorySummaries || {};
-        const entries = Object.entries(summaries);
-        if (entries.length > 0) {
-          entries.sort((a, b) => String(b[1]?.lastModifiedTime || '').localeCompare(String(a[1]?.lastModifiedTime || '')));
-          state.baselineId = entries[0][0];
-          targetId = state.baselineId;
-          state.isBaseline = !state.cascadeId;
-        } else if (window.__AGY_LATEST_CASCADE_ID__) {
-          state.baselineId = String(window.__AGY_LATEST_CASCADE_ID__);
-          targetId = state.baselineId;
-          state.isBaseline = !state.cascadeId;
-        }
-      }
-
-      if (!targetId) return;
-
       const data = await rpcPost('GetCascadeTrajectoryGeneratorMetadata', {
         cascadeId: targetId,
         generatorMetadataOffset: 0,
         includeMessages: false,
       });
-      if (state.disposed || !data) return;
+      if (state.disposed || !data || state.cascadeId !== targetId) return;
 
       const rows = data.generatorMetadata || [];
       if (rows.length > 0) {
         parseGeneratorMetadataRows(rows);
         state.lastPollAt = Date.now();
       } else {
-        // 若当前还没有历史记录，仍更新时间戳避免每 200ms 高频空刷，但 2 秒后会再次尝试
-        state.lastPollAt = Date.now() - 1000;
+        resetSessionMetrics({ keepInFlight: true });
+        state.lastPollAt = Date.now();
       }
     } catch {} finally {
       state.pollBusy = false;
@@ -1289,40 +1371,61 @@
   if (typeof origFetch === 'function' && !origFetch.__agyHudHooked) {
     const hookedFetch = async function (...args) {
       const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
-      const isStreamCall = /LanguageServerService\/(SendUserCascadeMessage|ResumeCascade|StreamCascadeReactiveUpdates|StartCascade)/i.test(reqUrl);
+      const isSendTurn = /LanguageServerService\/(SendUserCascadeMessage|ResumeCascade)/i.test(reqUrl);
       const isMetaCall = /LanguageServerService\/GetCascadeTrajectoryGeneratorMetadata/i.test(reqUrl);
 
-      if (isStreamCall && args[1]?.body && typeof args[1].body === 'string') {
+      let turnCascadeId = null;
+      if (isSendTurn && args[1]?.body && typeof args[1].body === 'string') {
         try {
           const parsed = JSON.parse(args[1].body);
           if (parsed?.cascadeId && typeof parsed.cascadeId === 'string') {
-            state.cascadeId = parsed.cascadeId;
-            state.isBaseline = false;
+            turnCascadeId = parsed.cascadeId;
           }
         } catch {}
       }
 
-      const isSendTurn = /LanguageServerService\/(SendUserCascadeMessage|ResumeCascade)/i.test(reqUrl);
-      if (isSendTurn) {
+      const routeId = detectRouteCascadeId();
+      const matchesActiveSession =
+        isSendTurn &&
+        (!routeId || !turnCascadeId || turnCascadeId === routeId);
+
+      if (matchesActiveSession) {
+        if (turnCascadeId && state.cascadeId !== turnCascadeId) {
+          state.cascadeId = turnCascadeId;
+          resetSessionMetrics();
+        }
         state.inFlight = true;
         state.inFlightSince = performance.now();
         render();
       }
 
+      const capturedId = matchesActiveSession ? state.cascadeId : null;
       try {
         const response = await origFetch.apply(this, args);
-        if (isSendTurn) {
+        if (matchesActiveSession) {
           setTimeout(() => {
+            if (state.disposed) return;
+            if (capturedId && state.cascadeId !== capturedId) return;
             state.inFlight = false;
             void pollMetadata();
           }, 150);
-          setTimeout(() => void pollMetadata(), 1000);
-        } else if (!isMetaCall && /LanguageServerService\/GetCascadeTrajectory/i.test(reqUrl)) {
-          setTimeout(() => void pollMetadata(), 200);
+          setTimeout(() => {
+            if (state.disposed) return;
+            if (capturedId && state.cascadeId !== capturedId) return;
+            void pollMetadata();
+          }, 1000);
+        } else if (
+          !isMetaCall &&
+          /LanguageServerService\/GetCascadeTrajectory/i.test(reqUrl) &&
+          (detectRouteCascadeId() || state.cascadeId)
+        ) {
+          setTimeout(() => {
+            if (!state.disposed) void pollMetadata();
+          }, 200);
         }
         return response;
       } catch (err) {
-        if (isSendTurn) {
+        if (matchesActiveSession && (!capturedId || state.cascadeId === capturedId)) {
           state.inFlight = false;
           render();
         }
@@ -1431,7 +1534,11 @@
     themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
   }
 
-  let lastRouteCheck = '';
+  let lastRouteCheck = detectRouteCascadeId() || '';
+  if (lastRouteCheck) {
+    state.cascadeId = lastRouteCheck;
+  }
+
   const tickTimer = setInterval(() => {
     if (state.disposed) return;
     ensureDocked();
@@ -1440,14 +1547,21 @@
     if (curRoute !== lastRouteCheck) {
       lastRouteCheck = curRoute;
       if (curRoute) {
-        state.cascadeId = curRoute;
-        state.isBaseline = false;
+        if (state.cascadeId !== curRoute) {
+          state.cascadeId = curRoute;
+          resetSessionMetrics();
+          render();
+        }
+        void pollMetadata();
       } else {
         state.cascadeId = null;
-        state.isBaseline = true;
+        resetSessionMetrics();
+        render();
       }
-      void pollMetadata();
+      return;
     }
+
+    if (!state.cascadeId) return;
 
     if (state.inFlight) {
       render();
@@ -1460,10 +1574,12 @@
   syncTheme();
   ensureDocked();
   render();
-  void pollMetadata();
+  if (state.cascadeId) {
+    void pollMetadata();
+  }
 
   globalThis.__AGY_HUD__ = {
-    version: '1.2.0',
+    version: '1.3.0',
     refresh: () => pollMetadata(),
     setShowContextText: (show) => {
       state.showCtxText = !!show;
@@ -1474,14 +1590,16 @@
       const v = Number(cap || 0);
       state.overrideCap = v >= 256000 ? v : 0;
       saveOverrideCap(state.overrideCap);
-      state.ctx.max = state.overrideCap > 0 ? state.overrideCap : 256000;
+      state.ctx.max = defaultMaxCap();
       if (state.ctx.used != null) {
         state.ctx.pct = Math.min(100, Math.max(0, (state.ctx.used / state.ctx.max) * 100));
       }
       render();
     },
     snapshot: () => ({
+      version: '1.3.0',
       docked: host.isConnected,
+      cascadeId: state.cascadeId,
       showCtxText: state.showCtxText,
       parentClass: host.parentElement?.className || null,
       nextSiblingTestId: host.nextElementSibling?.getAttribute?.('data-testid') || null,

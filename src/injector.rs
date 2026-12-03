@@ -634,43 +634,12 @@ pub fn set_hud_context_cap_via_cdp(mode: ContextMode) -> Result<usize, String> {
     Ok(updated)
 }
 
-pub fn find_latest_cascade_id_on_disk() -> String {
-    let dir = crate::patcher::user_home_dir()
-        .join(".gemini")
-        .join("antigravity")
-        .join("conversations");
-    let Ok(rd) = fs::read_dir(dir) else {
-        return String::new();
-    };
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".db") {
-            continue;
-        }
-        let id = name.trim_end_matches(".db").to_string();
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(mtime) = meta.modified() {
-                if best.as_ref().map(|b| mtime > b.0).unwrap_or(true) {
-                    best = Some((mtime, id));
-                }
-            }
-        }
-    }
-    best.map(|b| b.1).unwrap_or_default()
-}
-
 pub fn hot_inject_via_cdp() -> Result<usize, String> {
     let port = detect_active_cdp_port().ok_or("未检测到运行中的 DevToolsActivePort")?;
     let targets = fetch_cdp_targets(port)?;
     let cap = detect_configured_ctx_cap();
-    let latest_id = find_latest_cascade_id_on_disk();
     let payload_js = format!(
-        "(() => {{ try {{ if ({cap} > 0) localStorage.setItem('agy-hud-ctx-cap', '{cap}'); else localStorage.removeItem('agy-hud-ctx-cap'); window.__AGY_LATEST_CASCADE_ID__ = {:?}; }} catch {{}} }})();\n{}",
-        latest_id,
+        "(() => {{ try {{ if ({cap} > 0) localStorage.setItem('agy-hud-ctx-cap', '{cap}'); else localStorage.removeItem('agy-hud-ctx-cap'); }} catch {{}} }})();\n{}",
         AGY_HUD_JS
     );
     let mut injected = 0usize;

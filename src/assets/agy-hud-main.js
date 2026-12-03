@@ -34,23 +34,6 @@ function readConfiguredContextCap() {
   }
 }
 
-function findLatestCascadeIdOnDisk() {
-  try {
-    const dir = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations');
-    if (!fs.existsSync(dir)) return '';
-    const files = fs.readdirSync(dir)
-      .filter((f) => f.endsWith('.db'))
-      .map((f) => {
-        const p = path.join(dir, f);
-        return { id: f.slice(0, -3), mtime: fs.statSync(p).mtimeMs };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
-    return files[0]?.id || '';
-  } catch {
-    return '';
-  }
-}
-
 exports.installAgyHud = function (win) {
   const wc = win && win.webContents;
   if (!win || !wc) return;
@@ -68,8 +51,7 @@ exports.installAgyHud = function (win) {
       const src = getHudSource();
       if (src) {
         const cap = readConfiguredContextCap();
-        const latestId = findLatestCascadeIdOnDisk();
-        const boot = `try{if(${cap}>0)localStorage.setItem('agy-hud-ctx-cap','${cap}');else localStorage.removeItem('agy-hud-ctx-cap');window.__AGY_LATEST_CASCADE_ID__=${JSON.stringify(latestId)};}catch{};\n`;
+        const boot = `try{if(${cap}>0)localStorage.setItem('agy-hud-ctx-cap','${cap}');else localStorage.removeItem('agy-hud-ctx-cap');}catch{};\n`;
         void wc.executeJavaScript(boot + src).catch(() => {});
       }
     } catch {}
