@@ -112,12 +112,7 @@ pub fn inspect_hud_state() -> HudInspection {
     match fs::read(&asar_path) {
         Ok(raw) => match AsarArchive::parse(&raw) {
             Ok(arch) => {
-                let app_version = arch
-                    .extract_file("package.json")
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
-                    .unwrap_or_else(|| "unknown".to_string());
+                let app_version = read_asar_version(&arch);
 
                 let has_agy_hud = arch.lookup_node("dist/agy-hud.js").is_some();
                 let has_legacy = arch.lookup_node("dist/meter-renderer.js").is_some();
@@ -198,31 +193,86 @@ fn find_legacy_context_meter_backup(version: &str) -> Option<PathBuf> {
     None
 }
 
+fn read_asar_version(arch: &AsarArchive) -> String {
+    arch.extract_file("package.json")
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn is_injected_hook_line(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "try { require(\"./agy-hud-main\"); } catch {}"
+            | "require(\"./agy-hud-main\").installAgyHud(win);"
+            | "try { require(\"./meter-main\").ensureProxyEnvironment(process.env); } catch {}"
+            | "try { require(\"./meter-main\").ensureProxyEnvironment(env); } catch {}"
+            | "require(\"./meter-main\").installContextMeter(win);"
+    )
+}
+
 /// 剥离 dist/utils.js 中旧版 antigravity-context-viewer 或已有的 agy-hud 钩子，还原出纯净源码
 fn sanitize_utils_js(raw_utils: &str) -> String {
-    raw_utils
-        .replace("try { require(\"./agy-hud-main\"); } catch {}\n", "")
-        .replace("try { require(\"./agy-hud-main\"); } catch {}\r\n", "")
-        .replace(
-            "try { require(\"./meter-main\").ensureProxyEnvironment(process.env); } catch {}\n",
-            "",
-        )
-        .replace(
-            "\r\ntry { require(\"./meter-main\").ensureProxyEnvironment(process.env); } catch {}",
-            "",
-        )
-        .replace(
-            "\n    try { require(\"./meter-main\").ensureProxyEnvironment(env); } catch {}",
-            "",
-        )
-        .replace(
-            "\r\n    try { require(\"./meter-main\").ensureProxyEnvironment(env); } catch {}",
-            "",
-        )
-        .replace("    require(\"./meter-main\").installContextMeter(win);\n", "")
-        .replace("    require(\"./meter-main\").installContextMeter(win);\r\n", "")
-        .replace("    require(\"./agy-hud-main\").installAgyHud(win);\n", "")
-        .replace("    require(\"./agy-hud-main\").installAgyHud(win);\r\n", "")
+    let mut out = String::with_capacity(raw_utils.len());
+    for line in raw_utils.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if is_injected_hook_line(trimmed) {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// 在 dist/utils.js 的 createWindow 中定位首次加载 URL 的调用行，并注入 agy-hud-main 钩子
+fn patch_utils_js(clean_utils: &str) -> Result<String, String> {
+    let eol = if clean_utils.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let search_start = clean_utils
+        .find("function createWindow(")
+        .unwrap_or(0);
+
+    let mut target_line_start: Option<usize> = None;
+    let mut target_indent = "    ";
+    let mut offset = search_start;
+
+    for line in clean_utils[search_start..].split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_v237_anchor = trimmed.starts_with("void loadHubWindowUrl(win,")
+            || trimmed.starts_with("loadHubWindowUrl(win,");
+        let is_legacy_anchor = trimmed.starts_with("void win.loadURL(")
+            || trimmed.starts_with("win.loadURL(");
+
+        if is_v237_anchor || is_legacy_anchor {
+            let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+            target_indent = &line[..indent_len];
+            target_line_start = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+
+    let Some(insert_pos) = target_line_start else {
+        return Err(
+            "dist/utils.js 的 createWindow 中未找到 loadHubWindowUrl(win, ...) 或 win.loadURL(...) 锚点"
+                .to_string(),
+        );
+    };
+
+    let top_hook = format!("try {{ require(\"./agy-hud-main\"); }} catch {{}}{eol}");
+    let win_hook = format!("{target_indent}require(\"./agy-hud-main\").installAgyHud(win);{eol}");
+
+    let mut patched = String::with_capacity(clean_utils.len() + top_hook.len() + win_hook.len());
+    patched.push_str(&top_hook);
+    patched.push_str(&clean_utils[..insert_pos]);
+    patched.push_str(&win_hook);
+    patched.push_str(&clean_utils[insert_pos..]);
+    Ok(patched)
 }
 
 /// 剥离 dist/preload.js 中旧版 antigravity-context-viewer 注入的 contextMeterAPI
@@ -236,62 +286,74 @@ fn sanitize_preload_js(raw_preload: &str) -> String {
     }
 }
 
-/// 确保拥有一份纯净官方 app.asar.bak 备份，返回备份二进制内容
+/// 确保拥有一份与当前客户端版本一致的纯净官方 app.asar.bak 备份，返回备份二进制内容
 fn ensure_clean_asar_backup(asar_path: &Path, bak_path: &Path) -> Result<Vec<u8>, String> {
     if let Some(parent) = bak_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
 
+    let cur_raw = fs::read(asar_path).map_err(|e| format!("读取当前 app.asar 失败: {}", e))?;
+    let cur_arch = AsarArchive::parse(&cur_raw)?;
+    let cur_version = read_asar_version(&cur_arch);
+
     if bak_path.exists() {
-        let bak_raw = fs::read(bak_path).map_err(|e| format!("读取备份失败: {}", e))?;
-        let bak_arch = AsarArchive::parse(&bak_raw)?;
-        // 若已存在的 .bak 意外含有旧版插件，顺手净化它
-        if bak_arch.lookup_node("dist/meter-renderer.js").is_some()
-            || bak_arch.lookup_node("dist/agy-hud.js").is_some()
-        {
-            let cleaned = build_clean_stock_asar(&bak_raw)?;
-            let _ = fs::write(bak_path, &cleaned);
-            return Ok(cleaned);
+        if let Ok(bak_raw) = fs::read(bak_path) {
+            if let Ok(bak_arch) = AsarArchive::parse(&bak_raw) {
+                let bak_version = read_asar_version(&bak_arch);
+                if bak_version == cur_version {
+                    // 若已存在的 .bak 意外含有旧版插件，顺手净化它
+                    if bak_arch.lookup_node("dist/meter-renderer.js").is_some()
+                        || bak_arch.lookup_node("dist/agy-hud.js").is_some()
+                    {
+                        let cleaned = build_clean_stock_asar(&bak_raw)?;
+                        let _ = fs::write(bak_path, &cleaned);
+                        return Ok(cleaned);
+                    }
+                    return Ok(bak_raw);
+                }
+            }
         }
-        return Ok(bak_raw);
     }
 
     let legacy_adj_bak = PathBuf::from(format!("{}.bak", asar_path.display()));
     if legacy_adj_bak.exists() {
         if let Ok(legacy_raw) = fs::read(&legacy_adj_bak) {
             if let Ok(bak_arch) = AsarArchive::parse(&legacy_raw) {
-                let out = if bak_arch.lookup_node("dist/meter-renderer.js").is_some()
-                    || bak_arch.lookup_node("dist/agy-hud.js").is_some()
-                {
-                    build_clean_stock_asar(&legacy_raw)?
-                } else {
-                    legacy_raw
-                };
-                let _ = fs::write(bak_path, &out);
-                return Ok(out);
+                if read_asar_version(&bak_arch) == cur_version {
+                    let out = if bak_arch.lookup_node("dist/meter-renderer.js").is_some()
+                        || bak_arch.lookup_node("dist/agy-hud.js").is_some()
+                    {
+                        build_clean_stock_asar(&legacy_raw)?
+                    } else {
+                        legacy_raw
+                    };
+                    let _ = fs::write(bak_path, &out);
+                    return Ok(out);
+                }
             }
         }
     }
 
-    let cur_raw = fs::read(asar_path).map_err(|e| format!("读取当前 app.asar 失败: {}", e))?;
-    let cur_arch = AsarArchive::parse(&cur_raw)?;
-    let version = cur_arch
-        .extract_file("package.json")
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
-        .unwrap_or_else(|| "unknown".to_string());
-
-    // 优先采用旧版 AntigravityContextMeter 留下的官方原版 base 备份
-    if let Some(legacy_base) = find_legacy_context_meter_backup(&version) {
+    // 优先采用旧版 AntigravityContextMeter 留下的同版本官方原版 base 备份
+    if let Some(legacy_base) = find_legacy_context_meter_backup(&cur_version) {
         if let Ok(base_raw) = fs::read(&legacy_base) {
-            let _ = fs::write(bak_path, &base_raw);
-            return Ok(base_raw);
+            if let Ok(base_arch) = AsarArchive::parse(&base_raw) {
+                if read_asar_version(&base_arch) == cur_version {
+                    let _ = fs::write(bak_path, &base_raw);
+                    return Ok(base_raw);
+                }
+            }
         }
     }
 
-    // 否则从当前 app.asar 逆向剥离任何钩子得到 100% 纯净原版并存为 .bak
-    let cleaned = build_clean_stock_asar(&cur_raw)?;
+    // 否则若当前已是纯净版直接备份，否则逆向剥离任何钩子得到 100% 纯净原版并存为 .bak
+    let cleaned = if cur_arch.lookup_node("dist/meter-renderer.js").is_none()
+        && cur_arch.lookup_node("dist/agy-hud.js").is_none()
+    {
+        cur_raw
+    } else {
+        build_clean_stock_asar(&cur_raw)?
+    };
     let _ = fs::write(bak_path, &cleaned);
     Ok(cleaned)
 }
@@ -341,15 +403,7 @@ pub fn install_composer_hud() -> Result<Vec<String>, String> {
             .map_err(|e| e.to_string())?,
     );
 
-    let marker = "    void win.loadURL(url);";
-    if !clean_utils.contains(marker) {
-        return Err("dist/utils.js 中未找到 win.loadURL(url) 锚点".to_string());
-    }
-    let hook_line = "    require(\"./agy-hud-main\").installAgyHud(win);\n    void win.loadURL(url);";
-    let patched_utils = format!(
-        "try {{ require(\"./agy-hud-main\"); }} catch {{}}\n{}",
-        clean_utils.replacen(marker, hook_line, 1)
-    );
+    let patched_utils = patch_utils_js(&clean_utils)?;
 
     let mut overrides = BTreeMap::new();
     overrides.insert("dist/utils.js".to_string(), patched_utils.into_bytes());
@@ -687,4 +741,97 @@ pub fn hot_remove_via_cdp() -> Result<usize, String> {
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_and_sanitize_v237_load_hub_window_url() {
+        let sample = concat!(
+            "\"use strict\";\n",
+            "async function invokeWindowLoadUrl(win, url) {\n",
+            "    await win.loadURL(url);\n",
+            "}\n",
+            "function createWindow(url, storageManager, options) {\n",
+            "    win.loadURL = (targetUrl, options) => hubWcv.webContents.loadURL(targetUrl, options);\n",
+            "    const skipBootstrapMint = Boolean(options?.partition || options?.navigationPolicy);\n",
+            "    void loadHubWindowUrl(win, url, { skipBootstrapMint });\n",
+            "    return win;\n",
+            "}\n",
+        );
+
+        let patched = patch_utils_js(sample).expect("v2.37.0 应匹配 loadHubWindowUrl 锚点");
+        assert!(patched.starts_with("try { require(\"./agy-hud-main\"); } catch {}\n"));
+        assert!(patched.contains(
+            "    require(\"./agy-hud-main\").installAgyHud(win);\n    void loadHubWindowUrl(win, url, { skipBootstrapMint });\n"
+        ));
+        // 确保不会误注入到 invokeWindowLoadUrl 中
+        assert_eq!(patched.matches("installAgyHud(win)").count(), 1);
+        assert_eq!(sanitize_utils_js(&patched), sample);
+    }
+
+    #[test]
+    fn patch_and_sanitize_legacy_win_load_url_crlf() {
+        let sample = concat!(
+            "\"use strict\";\r\n",
+            "function createWindow(url) {\r\n",
+            "    void win.loadURL(url);\r\n",
+            "    return win;\r\n",
+            "}\r\n",
+        );
+
+        let patched = patch_utils_js(sample).expect("旧版应匹配 win.loadURL 锚点");
+        assert!(patched.starts_with("try { require(\"./agy-hud-main\"); } catch {}\r\n"));
+        assert!(patched.contains(
+            "    require(\"./agy-hud-main\").installAgyHud(win);\r\n    void win.loadURL(url);\r\n"
+        ));
+        assert_eq!(sanitize_utils_js(&patched), sample);
+    }
+
+    #[test]
+    fn patch_errors_when_no_anchor() {
+        let sample = "function createWindow(url) {\n    return win;\n}\n";
+        assert!(patch_utils_js(sample).is_err());
+    }
+
+    #[test]
+    fn roundtrip_installed_asar_in_memory() {
+        let asar_path = antigravity_asar_path();
+        if !asar_path.exists() {
+            return;
+        }
+        let raw = fs::read(&asar_path).expect("读取本机 app.asar");
+        let arch = AsarArchive::parse(&raw).expect("解析本机 app.asar");
+        let clean_utils = sanitize_utils_js(
+            &String::from_utf8(arch.extract_file("dist/utils.js").expect("提取 dist/utils.js"))
+                .expect("UTF-8"),
+        );
+        let patched_utils = patch_utils_js(&clean_utils).expect("适配当前客户端 dist/utils.js 锚点");
+        assert_eq!(patched_utils.matches("installAgyHud(win)").count(), 1);
+        assert_eq!(sanitize_utils_js(&patched_utils), clean_utils);
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("dist/utils.js".to_string(), patched_utils.into_bytes());
+        overrides.insert(
+            "dist/agy-hud-main.js".to_string(),
+            AGY_HUD_MAIN_JS.as_bytes().to_vec(),
+        );
+        overrides.insert("dist/agy-hud.js".to_string(), AGY_HUD_JS.as_bytes().to_vec());
+        let removals: BTreeSet<String> = LEGACY_FILES.iter().map(|s| s.to_string()).collect();
+
+        let repacked = repack_asar_in_memory(&raw, &overrides, &removals).expect("重打包 ASAR");
+        let repacked_arch = AsarArchive::parse(&repacked).expect("解析重打包后的 ASAR");
+        assert!(repacked_arch.lookup_node("dist/agy-hud-main.js").is_some());
+        assert!(repacked_arch.lookup_node("dist/agy-hud.js").is_some());
+
+        let cleaned_asar = build_clean_stock_asar(&repacked).expect("剥离还原 ASAR");
+        let cleaned_arch = AsarArchive::parse(&cleaned_asar).expect("解析还原后的 ASAR");
+        assert!(cleaned_arch.lookup_node("dist/agy-hud-main.js").is_none());
+        assert!(cleaned_arch.lookup_node("dist/agy-hud.js").is_none());
+        let restored_utils =
+            String::from_utf8(cleaned_arch.extract_file("dist/utils.js").unwrap()).unwrap();
+        assert_eq!(restored_utils, clean_utils);
+    }
 }

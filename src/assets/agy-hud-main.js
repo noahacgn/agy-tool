@@ -6,7 +6,9 @@ const path = require('path');
 try {
   const { app } = require('electron');
   if (app && typeof app.isReady === 'function' && !app.isReady()) {
-    app.commandLine.appendSwitch('remote-debugging-port', '0');
+    if (!app.commandLine.hasSwitch('remote-debugging-port')) {
+      app.commandLine.appendSwitch('remote-debugging-port', '0');
+    }
   }
 } catch {}
 
@@ -50,7 +52,8 @@ function findLatestCascadeIdOnDisk() {
 }
 
 exports.installAgyHud = function (win) {
-  if (!win || !win.webContents) return;
+  const wc = win && win.webContents;
+  if (!win || !wc) return;
   if (process.platform === 'win32') {
     try {
       if (typeof win.setMenuBarVisibility === 'function') win.setMenuBarVisibility(false);
@@ -59,18 +62,18 @@ exports.installAgyHud = function (win) {
   }
   const inject = () => {
     try {
-      if (win.isDestroyed()) return;
-      const url = win.webContents.getURL() || '';
+      if (win.isDestroyed?.() || wc.isDestroyed?.()) return;
+      const url = wc.getURL() || '';
       if (!/^https:\/\/127\.0\.0\.1:\d+\//.test(url)) return;
       const src = getHudSource();
       if (src) {
         const cap = readConfiguredContextCap();
         const latestId = findLatestCascadeIdOnDisk();
         const boot = `try{if(${cap}>0)localStorage.setItem('agy-hud-ctx-cap','${cap}');else localStorage.removeItem('agy-hud-ctx-cap');window.__AGY_LATEST_CASCADE_ID__=${JSON.stringify(latestId)};}catch{};\n`;
-        void win.webContents.executeJavaScript(boot + src).catch(() => {});
+        void wc.executeJavaScript(boot + src).catch(() => {});
       }
     } catch {}
   };
-  win.webContents.on('did-finish-load', inject);
-  win.webContents.on('did-navigate-in-page', inject);
+  wc.on('did-finish-load', inject);
+  wc.on('did-navigate-in-page', inject);
 };

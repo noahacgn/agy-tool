@@ -1613,7 +1613,13 @@ impl AgyToolApp {
                 .rounding(Rounding::same(6.0))
                 .min_size(Vec2::new(bw1, 28.0));
 
-                if ui.add_enabled(!self.busy, inject_btn).clicked() {
+                if ui
+                    .add_enabled(!self.busy, inject_btn)
+                    .on_hover_text(
+                        "持久化修改 app.asar（重启/新开窗口自动挂载 HUD），并顺带通过 CDP 立即刷新当前运行窗口",
+                    )
+                    .clicked()
+                {
                     self.spawn_task(egui_ctx.clone(), "正在后台注入状态栏…", |tx| {
                         match install_composer_hud() {
                             Ok(lines) => {
@@ -1638,7 +1644,13 @@ impl AgyToolApp {
                 .stroke(Stroke::new(1.0_f32, BORDER_LINE))
                 .min_size(Vec2::new(bw2, 28.0));
 
-                if ui.add_enabled(!self.busy, cdp_btn).clicked() {
+                if ui
+                    .add_enabled(!self.busy, cdp_btn)
+                    .on_hover_text(
+                        "不修改 app.asar，仅通过本地 CDP 调试端口向当前打开窗口临时热注入/重刷状态栏（重启或刷新页面后失效）",
+                    )
+                    .clicked()
+                {
                     self.spawn_task(egui_ctx.clone(), "正在实时刷新客户端状态栏…", |tx| {
                         match hot_inject_via_cdp() {
                             Ok(n) => {
@@ -1667,7 +1679,11 @@ impl AgyToolApp {
                 .stroke(Stroke::new(1.0_f32, BORDER_LINE))
                 .min_size(Vec2::new(bw3, 28.0));
 
-                if ui.add_enabled(!self.busy, uninst_btn).clicked() {
+                if ui
+                    .add_enabled(!self.busy, uninst_btn)
+                    .on_hover_text("从备份还原官方纯净 app.asar，并立即从当前运行窗口卸载 HUD")
+                    .clicked()
+                {
                     self.spawn_task(egui_ctx.clone(), "正在卸载状态栏并还原 app.asar…", |tx| {
                         match restore_stock_asar() {
                             Ok(lines) => {
