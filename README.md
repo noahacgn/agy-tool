@@ -44,6 +44,7 @@ Antigravity 合规能力增强中心与工具箱 —— **零修改语言服务�
 .\agy-tool.exe --restore-hud
 
 # 旧版高风险区：配合 presets/ 文件夹切换提示词与上下文
+.\agy-tool.exe --prompt strip-guidelines
 .\agy-tool.exe --prompt tier4-guardrails
 .\agy-tool.exe --context 900k
 .\agy-tool.exe --restore
@@ -51,6 +52,19 @@ Antigravity 合规能力增强中心与工具箱 —— **零修改语言服务�
 
 ### 方式三：手动从仓库安装插件
 将本仓库 [`plugins/`](./plugins/) 下的任意目录复制到 `~/.gemini/config/plugins/`（确保机器已安装 Node.js >= 18），Antigravity Desktop / `agy` CLI 下个回合自动热加载生效。
+
+---
+
+## 三、本分支增强与修复
+
+- **Antigravity v2.37+ 状态栏注入适配与加固**：兼容 `dist/utils.js` 中 `loadHubWindowUrl(win, ...)` 新窗口加载锚点（保留旧版 `win.loadURL` 兼容）与 `BaseWindow + WebContentsView` 生命周期；注入与还原前自动校验 `backup/app.asar.bak` 与当前客户端版本一致性，避免升级后误覆盖旧版备份。
+- **HUD 会话隔离、真实分组渲染与常驻数值持久化**：
+  - 切回新会话首页或切换会话时立即重置上下文与速率指标，并校验 `cascadeId` 防止复用历史会话数据或后台流串台；
+  - 按后端真实分组名与 token source/type 渲染上下文明细及三段堆叠进度条，修复 `Subagents` / `Skills` / `Plugins` / `Rules` 同名误标问题；
+  - 新增 `~/.gemini/agy-hud.json` 持久化存储，实现 GUI 勾选框与客户端 HUD 浮层「常驻文字」开关实时双向同步、跨窗口及重启后自动恢复（`--status` 同步展示当前状态）。
+- **原生 512K 默认上下文精准识别**：解析内置 Mendel `model_profiles` 快照，精准识别主流模型原生 512K 默认上下文及高容量变体（如 `claude-1m_840k` -> `840K`），同步修正 GUI 卡片、上下文配置区、CLI `--status` 与 HUD 默认上限显示，并与旧版 256K/128K 兜底门禁明确区分。
+- **系统提示词全文查看、对照与一键复制**：在旧版高风险区的模板分布条与明细表中支持点击查看系统提示词原文（含偏移与容量）、在「当前生效」与 `backup/*.bak`「官方原版」间切换对照，并提供单条与全部模板一键复制；同时修复内核状态卡片标签折行排版遮挡问题。
+- **新增 `strip-guidelines` 预设**：新增 [`presets/strip-guidelines/`](./presets/strip-guidelines/)，仅清空 `guidelines.tmpl`，其余模板保持官方原版。
 
 ---
 
