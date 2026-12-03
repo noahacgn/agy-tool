@@ -6,8 +6,8 @@ use crate::injector::{
 };
 use crate::patcher::{
     check_running_processes, display_slot_name, execute_patch_operations, format_slots_bundle,
-    inspect_all_binaries, kill_language_servers, local_appdata_dir, BinaryInspection, ContextMode,
-    ProcessStatus, PromptPatch, TemplateSlot,
+    format_token_cap_k, inspect_all_binaries, kill_language_servers, local_appdata_dir,
+    BinaryInspection, ContextMode, ProcessStatus, PromptPatch, TemplateSlot,
 };
 use crate::plugins::{
     detect_node, inspect_all_plugins, inspect_permission_optimization, install_all_plugins,
@@ -130,7 +130,11 @@ pub struct AgyToolApp {
 }
 
 impl AgyToolApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, dump_ui_path: Option<String>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        dump_ui_path: Option<String>,
+        initial_tab: MainTab,
+    ) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_daylight_visuals(&cc.egui_ctx);
 
@@ -154,7 +158,7 @@ impl AgyToolApp {
 
         let is_dump = dump_ui_path.is_some();
         let mut app = Self {
-            active_tab: MainTab::ComplianceHub,
+            active_tab: initial_tab,
             binaries: Vec::new(),
             presets: Vec::new(),
             selected_preset_idx: None,
@@ -239,7 +243,7 @@ impl AgyToolApp {
                     self.selected_preset_idx = None;
                 }
                 let m = b.effective_context_mode();
-                self.selected_context_mode = if m == ContextMode::Stock {
+                self.selected_context_mode = if m == ContextMode::Stock && !b.has_native_512k() {
                     ContextMode::Unlock900K
                 } else {
                     m
@@ -517,11 +521,11 @@ impl AgyToolApp {
     }
 
     fn run_full_recommended_async(&mut self, egui_ctx: egui::Context) {
-        self.selected_context_mode = ContextMode::Unlock900K;
+        let target_ctx_mode = self.selected_context_mode;
         let prompt_patch = self.selected_prompt_patch();
 
-        self.spawn_task(egui_ctx, "正在后台应用旧版推荐补丁…", move |tx| {
-            match execute_patch_operations(prompt_patch.as_ref(), Some(ContextMode::Unlock900K)) {
+        self.spawn_task(egui_ctx, "正在后台应用选中配置…", move |tx| {
+            match execute_patch_operations(prompt_patch.as_ref(), Some(target_ctx_mode)) {
                 Ok(lines) => {
                     for l in lines {
                         let _ = tx.send(WorkerEvent::Log(l));
@@ -1232,11 +1236,27 @@ impl AgyToolApp {
             ))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let right_reserve = if self.proc_status.language_server_running {
+                    296.0
+                } else {
+                    206.0
+                };
+                let left_w = (ui.available_width() - right_reserve - 8.0).max(240.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("⚠ 高风险进阶操作：修改 .exe 二进制提示词与上下文门禁可能触发风控或随更新失效。新版 agy 已原生支持 512K，推荐仅使用「合规插件中心」。")
-                            .size(11.5)
-                            .color(ACCENT_AMBER),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("⚠ 高风险进阶区：修改 .exe 可能触发风控或随更新失效。新版已原生默认 512K，推荐使用「合规插件中心」。")
+                                        .size(11.5)
+                                        .color(ACCENT_AMBER),
+                                )
+                                .wrap(),
+                            );
+                        },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1428,11 +1448,8 @@ impl AgyToolApp {
 
                             ui.add_space(3.0);
                             let ctx_mode = bin.effective_context_mode();
-                            let ctx_short = match ctx_mode {
-                                ContextMode::Stock => "256K/128K 默认",
-                                ContextMode::Unlock512K => "512K 已解锁",
-                                ContextMode::Unlock900K => "900K/1M 已解锁",
-                            };
+                            let ctx_short = bin.context_status_short();
+                            let ctx_detail = bin.context_status_detail();
                             let saved_chars = bin
                                 .total_slot_capacity
                                 .saturating_sub(bin.active_slot_bytes);
@@ -1448,13 +1465,15 @@ impl AgyToolApp {
                                 draw_kv_tag(
                                     ui,
                                     "上下文",
-                                    ctx_short,
+                                    &ctx_short,
                                     match ctx_mode {
+                                        ContextMode::Stock if bin.has_native_512k() => ACCENT_GREEN,
                                         ContextMode::Stock => FG_SUB,
                                         ContextMode::Unlock512K => ACCENT_AMBER,
                                         ContextMode::Unlock900K => ACCENT_GREEN,
                                     },
-                                );
+                                )
+                                .on_hover_text(ctx_detail);
                                 draw_kv_tag(
                                     ui,
                                     "字数",
@@ -1662,6 +1681,14 @@ impl AgyToolApp {
     }
 
     fn render_section_03_context(&mut self, ui: &mut egui::Ui, egui_ctx: &egui::Context) {
+        let active_bin = self
+            .binaries
+            .get(self.selected_binary_tab)
+            .filter(|b| b.exists);
+        let native_info = active_bin.and_then(|b| b.native_checkpoints.clone());
+        let native_cap = active_bin.and_then(|b| b.native_default_tokens());
+        let has_native_512k = active_bin.is_some_and(|b| b.has_native_512k());
+
         panel_card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1672,37 +1699,120 @@ impl AgyToolApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("仅针对尚未原生开放 512K 的旧版内核")
-                            .size(10.5)
-                            .color(FG_MUTED),
+                        RichText::new(if has_native_512k {
+                            "当前内核已原生默认 512K"
+                        } else {
+                            "仅针对尚未原生开放 512K 的旧版内核"
+                        })
+                        .size(10.5)
+                        .color(if has_native_512k {
+                            ACCENT_GREEN
+                        } else {
+                            FG_MUTED
+                        }),
                     );
                 });
             });
             ui.add_space(5.0);
 
-            let modes = [
-                (
-                    ContextMode::Unlock900K,
-                    "解锁 900K / 1M 上下文",
-                    "上限 983,040 token",
-                    "解除旧版内核 256K(桌面端) / 128K(IDE) 封顶并同步前端显示为 983,040",
-                    ACCENT_GREEN,
-                ),
-                (
-                    ContextMode::Unlock512K,
-                    "解锁 512K 上下文",
-                    "上限 512,000 token",
-                    "将旧版内核压缩阈值与前端显示上限同步提升至 512,000",
-                    ACCENT_AMBER,
-                ),
-                (
-                    ContextMode::Stock,
-                    "恢复官方默认上限",
-                    "默认原版",
-                    "从 backup/ 备份还原默认上下文阈值，并移除配置文件中的自定义窗口项",
-                    FG_MUTED,
-                ),
-            ];
+            if let Some(ref info) = native_info {
+                if info.primary_limit >= 512_000 {
+                    let mut note = format!(
+                        "✔ 内置 model_profiles 主流模型已原生 {} ({} token)",
+                        format_token_cap_k(info.primary_limit),
+                        fmt_int(info.primary_limit as usize),
+                    );
+                    if let (Some(ref vname), Some(vlim)) = (&info.variant_name, info.variant_limit)
+                    {
+                        note.push_str(&format!(
+                            "，含 {}: {}",
+                            vname,
+                            format_token_cap_k(vlim)
+                        ));
+                    }
+                    note.push_str("；下方仅改旧版兜底门禁。");
+
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(5, 150, 105, 12))
+                        .rounding(Rounding::same(5.0))
+                        .inner_margin(Margin::symmetric(8.0, 4.5))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(5, 150, 105, 70),
+                        ))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(note).size(10.5).color(ACCENT_GREEN),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+
+            let stock_title = if let Some(cap) = native_cap {
+                if cap >= 512_000 {
+                    format!("保持 / 恢复官方默认 (原生 {})", format_token_cap_k(cap))
+                } else {
+                    "恢复官方默认上限".to_string()
+                }
+            } else {
+                "恢复官方默认上限".to_string()
+            };
+            let stock_badge = match native_cap {
+                Some(cap) if cap >= 512_000 => format!("原生 {} 默认", format_token_cap_k(cap)),
+                Some(cap) => format!("默认 {}", format_token_cap_k(cap)),
+                None => "默认原版".to_string(),
+            };
+            let stock_desc = if let Some(cap) = native_cap.filter(|&c| c >= 512_000) {
+                format!(
+                    "保持官方默认（当前内核主流模型原生 {}），还原旧版门禁并移除自定义窗口项",
+                    format_token_cap_k(cap)
+                )
+            } else {
+                "从 backup/ 备份还原默认上下文阈值，并移除配置文件中的自定义窗口项".to_string()
+            };
+            let stock_badge_col = if has_native_512k {
+                ACCENT_GREEN
+            } else {
+                FG_MUTED
+            };
+
+            let opt_900k = (
+                ContextMode::Unlock900K,
+                "解锁 900K / 1M 上下文".to_string(),
+                "上限 983,040 token".to_string(),
+                "解除旧版内核 256K(桌面端) / 128K(IDE) 封顶并同步前端显示为 983,040".to_string(),
+                ACCENT_GREEN,
+            );
+            let opt_512k = (
+                ContextMode::Unlock512K,
+                "解锁 512K 上下文".to_string(),
+                "上限 512,000 token".to_string(),
+                if has_native_512k {
+                    "仅将旧版兜底门禁与前端覆盖值设为 512,000（当前内核主流模型已原生 512K）"
+                        .to_string()
+                } else {
+                    "将旧版内核压缩阈值与前端显示上限同步提升至 512,000".to_string()
+                },
+                ACCENT_AMBER,
+            );
+            let opt_stock = (
+                ContextMode::Stock,
+                stock_title,
+                stock_badge,
+                stock_desc,
+                stock_badge_col,
+            );
+
+            let modes = if has_native_512k {
+                [opt_stock, opt_900k, opt_512k]
+            } else {
+                [opt_900k, opt_512k, opt_stock]
+            };
 
             for (idx, (mode, title, badge, desc, badge_col)) in modes.into_iter().enumerate() {
                 let selected = self.selected_context_mode == mode;
@@ -1710,9 +1820,9 @@ impl AgyToolApp {
                     ui,
                     ("ctx_opt", idx),
                     selected,
-                    title,
-                    badge,
-                    desc,
+                    &title,
+                    &badge,
+                    &desc,
                     ACCENT_GREEN,
                     badge_col,
                 ) {
@@ -1722,14 +1832,26 @@ impl AgyToolApp {
             }
 
             ui.add_space(3.0);
+            let apply_label = match (self.selected_context_mode, native_cap) {
+                (ContextMode::Stock, Some(cap)) if cap >= 512_000 => {
+                    format!(
+                        "应用选中的上下文上限: 官方默认 (原生 {})",
+                        format_token_cap_k(cap)
+                    )
+                }
+                (ContextMode::Stock, Some(cap)) => {
+                    format!(
+                        "应用选中的上下文上限: 官方默认 ({})",
+                        format_token_cap_k(cap)
+                    )
+                }
+                (m, _) => format!("应用选中的上下文上限: {}", m.label()),
+            };
             let apply_ctx_btn = egui::Button::new(
-                RichText::new(format!(
-                    "应用选中的上下文上限: {}",
-                    self.selected_context_mode.label()
-                ))
-                .size(12.0)
-                .strong()
-                .color(Color32::from_rgb(250, 252, 255)),
+                RichText::new(apply_label)
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::from_rgb(250, 252, 255)),
             )
             .fill(ACCENT_GREEN)
             .rounding(Rounding::same(6.0))
@@ -2720,7 +2842,7 @@ fn draw_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-fn draw_kv_tag(ui: &mut egui::Ui, k: &str, v: &str, v_col: Color32) {
+fn draw_kv_tag(ui: &mut egui::Ui, k: &str, v: &str, v_col: Color32) -> egui::Response {
     let pad_x = 6.0;
     let pad_y = 2.0;
     let gap = 4.0;
@@ -2748,7 +2870,7 @@ fn draw_kv_tag(ui: &mut egui::Ui, k: &str, v: &str, v_col: Color32) {
     let total_w = pad_x * 2.0 + key_galley.size().x + gap + val_galley.size().x;
     let total_h = pad_y * 2.0 + text_h;
 
-    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect_filled(rect, Rounding::same(4.0), BG_PANEL);
@@ -2764,6 +2886,7 @@ fn draw_kv_tag(ui: &mut egui::Ui, k: &str, v: &str, v_col: Color32) {
         p.galley(key_pos, key_galley, FG_MUTED);
         p.galley(val_pos, val_galley, v_col);
     }
+    resp
 }
 
 fn setup_fonts(ctx: &egui::Context) {

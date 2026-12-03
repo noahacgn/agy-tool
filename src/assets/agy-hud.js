@@ -13,6 +13,7 @@
 
   const STORAGE_KEY_SHOW_TEXT = 'agy-hud-show-ctx-text';
   const STORAGE_KEY_CTX_CAP = 'agy-hud-ctx-cap';
+  const DEFAULT_MAX_CAP = 512000;
   const RING_R = 5.0;
   const RING_C = 2 * Math.PI * RING_R;
 
@@ -57,6 +58,7 @@
     return {
       used: null,
       max: maxCap,
+      serverMax: null,
       pct: null,
       groups: [],
       exceeded: false,
@@ -99,12 +101,20 @@
     inFlightSince: 0,
     lastPollAt: 0,
     pollBusy: false,
-    ctx: createEmptyCtx(initialOverrideCap > 0 ? initialOverrideCap : 256000),
+    ctx: createEmptyCtx(initialOverrideCap > 0 ? initialOverrideCap : DEFAULT_MAX_CAP),
     speed: createEmptySpeed(),
   };
 
   function defaultMaxCap() {
-    return state.overrideCap > 0 ? state.overrideCap : 256000;
+    return state.overrideCap > 0 ? state.overrideCap : DEFAULT_MAX_CAP;
+  }
+
+  function effectiveMaxCap(serverMax) {
+    const srv = Number(serverMax || 0);
+    if (state.overrideCap > 0) {
+      return srv > 0 ? Math.max(srv, state.overrideCap) : state.overrideCap;
+    }
+    return srv > 0 ? srv : DEFAULT_MAX_CAP;
   }
 
   function resetSessionMetrics({ keepInFlight = false } = {}) {
@@ -695,7 +705,7 @@
     <div class="pop-hdr">
       <div class="pop-title">
         <span>CONTEXT &amp; TPS</span>
-        <span class="badge-tag" id="pop-cap-badge">256K</span>
+        <span class="badge-tag" id="pop-cap-badge">512K</span>
         <span class="badge-tag" id="pop-state-badge" data-tone="good">就绪</span>
       </div>
       <div class="hdr-actions">
@@ -709,7 +719,7 @@
     <div class="ctx-main-row">
       <div>
         <span class="ctx-big" id="pop-ctx-used">—</span>
-        <span class="ctx-sub" id="pop-ctx-max"> / 256,000 (—)</span>
+        <span class="ctx-sub" id="pop-ctx-max"> / 512,000 (—)</span>
       </div>
       <div class="ctx-sub" id="pop-ctx-remain">余 —</div>
     </div>
@@ -916,11 +926,12 @@
     if (latestCtxRow) {
       const cwm = latestCtxRow.chatModel.chatStartMetadata.contextWindowMetadata;
       const used = Number(cwm.estimatedTokensUsed ?? cwm.tokenBreakdown?.totalTokens ?? 0);
-      const rawMax = Number(cwm.maxContextTokens || 256000);
-      const max = state.overrideCap > 0 ? state.overrideCap : (rawMax > 0 ? rawMax : 256000);
+      const rawMax = Number(cwm.maxContextTokens || 0);
+      const max = effectiveMaxCap(rawMax);
       const rawGroups = Array.isArray(cwm.tokenBreakdown?.groups) ? cwm.tokenBreakdown.groups : [];
 
       state.ctx.used = used > 0 ? used : null;
+      state.ctx.serverMax = rawMax > 0 ? rawMax : null;
       state.ctx.max = max;
       state.ctx.pct = state.ctx.used != null && state.ctx.max > 0
         ? Math.min(100, Math.max(0, (state.ctx.used / state.ctx.max) * 100))
@@ -1124,9 +1135,10 @@
     if (state.disposed) return;
     ensureDocked();
 
-    if (state.overrideCap > 0 && state.ctx.max !== state.overrideCap) {
-      state.ctx.max = state.overrideCap;
-      if (state.ctx.used != null) {
+    const nextMax = effectiveMaxCap(state.ctx.serverMax);
+    if (state.ctx.max !== nextMax) {
+      state.ctx.max = nextMax;
+      if (state.ctx.used != null && state.ctx.max > 0) {
         state.ctx.pct = Math.min(100, Math.max(0, (state.ctx.used / state.ctx.max) * 100));
       }
     }
@@ -1219,7 +1231,11 @@
 
     // 4. 详情浮层 (Popover)
     const capBadge = $('pop-cap-badge');
-    capBadge.textContent = max >= 900000 ? '1M 解锁' : max >= 500000 ? '512K' : '256K';
+    capBadge.textContent = max >= 900000
+      ? (state.overrideCap >= 900000 ? '1M 解锁' : '1M')
+      : max >= 1000
+      ? `${Math.round(max / 1000)}K`
+      : String(max);
     capBadge.setAttribute('data-tone', max >= 500000 ? 'good' : 'normal');
 
     const stateBadge = $('pop-state-badge');
@@ -1527,8 +1543,8 @@
       const nextCap = loadOverrideCap();
       if (state.overrideCap !== nextCap) {
         state.overrideCap = nextCap;
-        state.ctx.max = defaultMaxCap();
-        if (state.ctx.used != null) {
+        state.ctx.max = effectiveMaxCap(state.ctx.serverMax);
+        if (state.ctx.used != null && state.ctx.max > 0) {
           state.ctx.pct = Math.min(100, Math.max(0, (state.ctx.used / state.ctx.max) * 100));
         }
         render();
@@ -1619,8 +1635,8 @@
       const v = Number(cap || 0);
       state.overrideCap = v >= 256000 ? v : 0;
       saveOverrideCap(state.overrideCap);
-      state.ctx.max = defaultMaxCap();
-      if (state.ctx.used != null) {
+      state.ctx.max = effectiveMaxCap(state.ctx.serverMax);
+      if (state.ctx.used != null && state.ctx.max > 0) {
         state.ctx.pct = Math.min(100, Math.max(0, (state.ctx.used / state.ctx.max) * 100));
       }
       render();

@@ -6,7 +6,7 @@ mod plugins;
 mod presets;
 
 use eframe::egui;
-use gui::AgyToolApp;
+use gui::{AgyToolApp, MainTab};
 use injector::{
     hot_inject_via_cdp, hot_remove_via_cdp, inspect_hud_state, install_composer_hud,
     restore_stock_asar,
@@ -78,9 +78,34 @@ fn print_cli_status() {
             bin.total_slot_capacity as f64 / 1024.0,
             bin.slots.len()
         );
+        println!("    上下文状态: {}", bin.context_status_short());
+        if let Some(ref info) = bin.native_checkpoints {
+            let mut detail = format!(
+                "    内置模型默认 (model_profiles): 主流 {} ({} token, {}/{} 组)",
+                patcher::format_token_cap_k(info.primary_limit),
+                info.primary_limit,
+                info.primary_profile_count,
+                info.total_profiles
+            );
+            if let (Some(ref vname), Some(vlim)) = (&info.variant_name, info.variant_limit) {
+                detail.push_str(&format!(
+                    " | 变体 {}: {} ({} token)",
+                    vname,
+                    patcher::format_token_cap_k(vlim),
+                    vlim
+                ));
+            }
+            println!("{}", detail);
+        }
         for g in &bin.context_gates {
+            let gate_label = if bin.has_native_512k() && g.mode == ContextMode::Stock {
+                "旧版兜底门禁"
+            } else {
+                "上下文门禁"
+            };
             println!(
-                "    上下文门禁: [{}] ({} @0x{:X})",
+                "    {}: [{}] ({} @0x{:X})",
+                gate_label,
                 g.mode.label(),
                 g.desc,
                 g.offset
@@ -133,7 +158,7 @@ AGY-TOOL v2.0 — Antigravity 合规增强中心 (Codemode / Output Guard / 512K
     );
 }
 
-fn launch_gui(dump_ui_path: Option<String>) -> eframe::Result<()> {
+fn launch_gui(dump_ui_path: Option<String>, initial_tab: MainTab) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AGY-TOOL v2.0 — Antigravity 合规增强中心与工具箱")
@@ -144,21 +169,26 @@ fn launch_gui(dump_ui_path: Option<String>) -> eframe::Result<()> {
     eframe::run_native(
         "agy-tool",
         options,
-        Box::new(move |cc| Ok(Box::new(AgyToolApp::new(cc, dump_ui_path)))),
+        Box::new(move |cc| Ok(Box::new(AgyToolApp::new(cc, dump_ui_path, initial_tab)))),
     )
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || (args.len() == 1 && args[0] == "--gui") {
-        if let Err(e) = launch_gui(None) {
+        if let Err(e) = launch_gui(None, MainTab::ComplianceHub) {
             eprintln!("GUI 启动失败: {}", e);
             std::process::exit(1);
         }
         return;
     }
-    if args.len() == 2 && args[0] == "--dump-ui" {
-        let _ = launch_gui(Some(args[1].clone()));
+    if (args.len() == 2 || args.len() == 3) && args[0] == "--dump-ui" {
+        let tab = if args.get(2).is_some_and(|s| s.eq_ignore_ascii_case("legacy")) {
+            MainTab::LegacyBinaryPatch
+        } else {
+            MainTab::ComplianceHub
+        };
+        let _ = launch_gui(Some(args[1].clone()), tab);
         return;
     }
 

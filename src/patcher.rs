@@ -56,7 +56,7 @@ pub enum ContextMode {
 impl ContextMode {
     pub fn label(&self) -> &'static str {
         match self {
-            ContextMode::Stock => "官方默认 (256K / 128K)",
+            ContextMode::Stock => "官方默认",
             ContextMode::Unlock512K => "已解锁 512K 上下文",
             ContextMode::Unlock900K => "已解锁 900K / 1M 上下文",
         }
@@ -76,7 +76,7 @@ impl ContextMode {
 pub struct ContextSignature {
     pub id: &'static str,
     pub desc: &'static str,
-    pub stock_hex: &'static str,
+    pub stock_hexes: &'static [&'static str],
     pub patch_512k_hex: &'static str,
     pub patch_900k_hex: &'static str,
 }
@@ -85,32 +85,64 @@ pub const CONTEXT_SIGNATURES: &[ContextSignature] = &[
     ContextSignature {
         id: "cli_main_256k_cap",
         desc: "CLI/Desktop GetCheckpointConfig 主路径 256K (0x3e800) cmovb 封顶",
-        stock_hex: "8b54244c81fa00e80300be00e803000f42f289742450",
+        stock_hexes: &["8b54244c81fa00e80300be00e803000f42f289742450"],
         patch_512k_hex: "8b54244c81fa00d00700be00d007000f42f289742450",
         patch_900k_hex: "8b54244c81fa00e8030089d690909090909089742450",
     },
     ContextSignature {
         id: "cli_fallback_256k_cap",
         desc: "CLI/Desktop GetCheckpointConfig 兜底 256K (0x3e800) 赋值",
-        stock_hex: "837a14007f07c7400c00e80300",
+        stock_hexes: &["837a14007f07c7400c00e80300"],
         patch_512k_hex: "837a14007f07c7400c00d00700",
         patch_900k_hex: "837a14007f07c7400ca0bb0d00",
     },
     ContextSignature {
         id: "cli_serializer_max_ctx",
         desc: "CLI/Desktop populateContextWindowMetadata 前端上限显示值",
-        stock_hex: "4889442470488b8c24a80100008908b830000000",
+        stock_hexes: &[
+            "4889442470488b8c24a80100008908b830000000",
+            "4889442470488b8c24a00100008908b830000000",
+        ],
         patch_512k_hex: "4889442470c70000d0070090909090b830000000",
         patch_900k_hex: "4889442470c70000000f0090909090b830000000",
     },
     ContextSignature {
         id: "ide_main_128k_cap",
         desc: "IDE GetCheckpointConfig 主路径 128K (0x1f400) cmovb 封顶",
-        stock_hex: "8b4c245429d181f900f40100ba00f401000f42d18954244c",
+        stock_hexes: &["8b4c245429d181f900f40100ba00f401000f42d18954244c"],
         patch_512k_hex: "8b4c245429d181f900d00700ba00d007000f42d18954244c",
         patch_900k_hex: "8b4c245429d181f900f4010089ca9090909090908954244c",
     },
 ];
+
+/// 从二进制内置的 Mendel 实验配置快照 (snapshotmendelfp `model_profiles`) 解析出的原生默认上下文上限。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCheckpointInfo {
+    /// 主流模型默认 CASCADE_USE_EXPERIMENT_CHECKPOINTER 的 max_token_limit (如 512_000)
+    pub primary_limit: u32,
+    /// 使用 primary_limit 的模型配置组数
+    pub primary_profile_count: usize,
+    /// 包含 CASCADE_USE_EXPERIMENT_CHECKPOINTER 的模型配置组总数
+    pub total_profiles: usize,
+    /// base.checkpoint-variant 激活的高容量变体名 (如 "claude-1m_840k")
+    pub variant_name: Option<String>,
+    /// 该激活变体对应的 max_token_limit (如 840_000)
+    pub variant_limit: Option<u32>,
+}
+
+pub fn format_token_cap_k(tokens: u32) -> String {
+    if tokens >= 1_000_000 {
+        if tokens % 1_000_000 == 0 {
+            format!("{}M", tokens / 1_000_000)
+        } else {
+            format!("{:.1}M", tokens as f64 / 1_000_000.0)
+        }
+    } else if tokens >= 1_000 {
+        format!("{}K", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -194,6 +226,7 @@ pub struct BinaryInspection {
     pub active_slot_bytes: usize,
     pub slots: Vec<TemplateSlot>,
     pub context_gates: Vec<ContextGateHit>,
+    pub native_checkpoints: Option<NativeCheckpointInfo>,
     pub error: Option<String>,
 }
 
@@ -214,6 +247,95 @@ impl BinaryInspection {
         } else {
             ContextMode::Stock
         }
+    }
+
+    /// 检测该二进制在未打补丁时实际生效的默认上下文上限 (优先读取内置 `model_profiles`，其次回退旧版门禁签名)。
+    pub fn native_default_tokens(&self) -> Option<u32> {
+        if let Some(ref info) = self.native_checkpoints {
+            if info.primary_limit > 0 {
+                return Some(info.primary_limit);
+            }
+        }
+        let has_cli_gate = self
+            .context_gates
+            .iter()
+            .any(|g| g.id == "cli_main_256k_cap" || g.id == "cli_fallback_256k_cap");
+        let has_ide_gate = self
+            .context_gates
+            .iter()
+            .any(|g| g.id == "ide_main_128k_cap");
+        if has_ide_gate && !has_cli_gate {
+            Some(128_000)
+        } else if has_cli_gate {
+            Some(256_000)
+        } else {
+            None
+        }
+    }
+
+    pub fn has_native_512k(&self) -> bool {
+        self.native_default_tokens()
+            .is_some_and(|t| t >= 512_000)
+    }
+
+    pub fn context_status_short(&self) -> String {
+        match self.effective_context_mode() {
+            ContextMode::Unlock900K => "900K/1M 已解锁".to_string(),
+            ContextMode::Unlock512K => "512K 已解锁".to_string(),
+            ContextMode::Stock => match self.native_default_tokens() {
+                Some(cap) if cap >= 512_000 => format!("{} 原生默认", format_token_cap_k(cap)),
+                Some(cap) => format!("{} 默认", format_token_cap_k(cap)),
+                None => "官方默认".to_string(),
+            },
+        }
+    }
+
+    pub fn context_status_detail(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(ref info) = self.native_checkpoints {
+            let mut s = format!(
+                "内置 model_profiles 主流模型默认 {} ({} token，共 {}/{} 组)",
+                format_token_cap_k(info.primary_limit),
+                info.primary_limit,
+                info.primary_profile_count,
+                info.total_profiles
+            );
+            if let (Some(ref vname), Some(vlim)) = (&info.variant_name, info.variant_limit) {
+                s.push_str(&format!(
+                    "；激活变体 {} 为 {} ({} token)",
+                    vname,
+                    format_token_cap_k(vlim),
+                    vlim
+                ));
+            }
+            lines.push(s);
+        }
+        match self.effective_context_mode() {
+            ContextMode::Stock if self.has_native_512k() => {
+                lines.push(
+                    "旧版 GetCheckpointConfig 256K 门禁仅作用于无 model_profiles 覆盖的兜底路径。"
+                        .to_string(),
+                );
+            }
+            ContextMode::Stock => {
+                if let Some(cap) = self.native_default_tokens() {
+                    lines.push(format!(
+                        "检测到旧版内核默认门禁上限 {} ({} token)。",
+                        format_token_cap_k(cap),
+                        cap
+                    ));
+                } else {
+                    lines.push("未命中旧版 256K/128K 门禁补丁，当前为官方默认状态。".to_string());
+                }
+            }
+            ContextMode::Unlock512K => {
+                lines.push("已对旧版二进制门禁写入 512K (512,000) 补丁。".to_string());
+            }
+            ContextMode::Unlock900K => {
+                lines.push("已对旧版二进制门禁写入 900K / 1M (983,040) 补丁。".to_string());
+            }
+        }
+        lines.join("\n")
     }
 
     pub fn is_prompt_stock(&self) -> bool {
@@ -404,10 +526,197 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    find_subslice_from(haystack, needle, 0)
+}
+
+fn find_subslice_from(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start >= haystack.len() || needle.len() > haystack.len() - start {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let first = needle[0];
+    let last_valid = haystack.len() - needle.len();
+    let mut pos = start;
+    while pos <= last_valid {
+        let rel = haystack[pos..=last_valid]
+            .iter()
+            .position(|&b| b == first)?;
+        let idx = pos + rel;
+        if &haystack[idx..idx + needle.len()] == needle {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+fn extract_balanced_json_object(buf: &[u8], start: usize, max_bytes: usize) -> Option<&[u8]> {
+    if buf.get(start) != Some(&b'{') {
+        return None;
+    }
+    let end_limit = start.saturating_add(max_bytes).min(buf.len());
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, &b) in buf[start..end_limit].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&buf[start..=start + offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_string_field(slice: &[u8], field_key: &[u8]) -> Option<String> {
+    let mut search_from = 0usize;
+    let mut last_match = None;
+    while let Some(pos) = find_subslice_from(slice, field_key, search_from) {
+        let mut p = pos + field_key.len();
+        while p < slice.len() && slice[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if slice.get(p) == Some(&b':') {
+            p += 1;
+            while p < slice.len() && slice[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if slice.get(p) == Some(&b'"') {
+                let str_start = p;
+                p += 1;
+                let mut escaped = false;
+                while p < slice.len() {
+                    let b = slice[p];
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        if let Ok(val) = serde_json::from_slice::<String>(&slice[str_start..=p]) {
+                            if !val.is_empty() {
+                                last_match = Some(val);
+                            }
+                        }
+                        break;
+                    }
+                    p += 1;
+                }
+            }
+        }
+        search_from = pos + field_key.len();
+    }
+    last_match
+}
+
+fn extract_max_token_limit(raw: &serde_json::Value) -> Option<u32> {
+    let parsed_owned;
+    let obj = if let Some(s) = raw.as_str() {
+        parsed_owned = serde_json::from_str::<serde_json::Value>(s).ok()?;
+        parsed_owned.as_object()?
+    } else {
+        raw.as_object()?
+    };
+    let lim = obj.get("max_token_limit")?;
+    if let Some(n) = lim.as_u64() {
+        u32::try_from(n).ok().filter(|&v| v > 0)
+    } else if let Some(s) = lim.as_str() {
+        s.trim().parse::<u32>().ok().filter(|&v| v > 0)
+    } else {
+        None
+    }
+}
+
+/// 扫描二进制内嵌的 Mendel 快照 JSON (`model_profiles`)，提取各模型原生默认 `max_token_limit`。
+pub fn inspect_native_checkpoint_profiles(buf: &[u8]) -> Option<NativeCheckpointInfo> {
+    const NEEDLE: &[u8] = b"\"model_profiles\"";
+    let mut search_from = 0usize;
+    while let Some(key_pos) = find_subslice_from(buf, NEEDLE, search_from) {
+        search_from = key_pos + NEEDLE.len();
+        let mut p = search_from;
+        while p < buf.len() && buf[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if buf.get(p) != Some(&b':') {
+            continue;
+        }
+        p += 1;
+        while p < buf.len() && buf[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if buf.get(p) != Some(&b'{') {
+            continue;
+        }
+        let Some(obj_slice) = extract_balanced_json_object(buf, p, 512 * 1024) else {
+            continue;
+        };
+        let Ok(serde_json::Value::Object(profiles)) =
+            serde_json::from_slice::<serde_json::Value>(obj_slice)
+        else {
+            continue;
+        };
+
+        let prefix_start = key_pos.saturating_sub(128 * 1024);
+        let variant_name =
+            extract_json_string_field(&buf[prefix_start..key_pos], b"\"checkpoint-variant\"");
+        let variant_key = variant_name
+            .as_ref()
+            .map(|v| format!("CASCADE_USE_EXPERIMENT_CHECKPOINTER/{}", v));
+
+        let mut standard_limits = Vec::new();
+        let mut variant_limit: Option<u32> = None;
+
+        for profile_val in profiles.values() {
+            let Some(profile_obj) = profile_val.as_object() else {
+                continue;
+            };
+            if let Some(raw_ckpt) = profile_obj.get("CASCADE_USE_EXPERIMENT_CHECKPOINTER") {
+                if let Some(lim) = extract_max_token_limit(raw_ckpt) {
+                    standard_limits.push(lim);
+                }
+            }
+            if let Some(ref vk) = variant_key {
+                if let Some(raw_var) = profile_obj.get(vk) {
+                    if let Some(lim) = extract_max_token_limit(raw_var) {
+                        variant_limit = Some(variant_limit.map_or(lim, |cur| cur.max(lim)));
+                    }
+                }
+            }
+        }
+
+        if let Some(&primary_limit) = standard_limits.iter().max() {
+            let primary_profile_count = standard_limits
+                .iter()
+                .filter(|&&v| v == primary_limit)
+                .count();
+            return Some(NativeCheckpointInfo {
+                primary_limit,
+                primary_profile_count,
+                total_profiles: standard_limits.len(),
+                variant_name: if variant_limit.is_some() {
+                    variant_name
+                } else {
+                    None
+                },
+                variant_limit,
+            });
+        }
+    }
+    None
 }
 
 pub fn compute_active_bytes(raw_text: &str) -> (usize, bool) {
@@ -611,11 +920,15 @@ pub fn write_padded_template(
 pub fn inspect_context_state(buf: &[u8]) -> Vec<ContextGateHit> {
     let mut results = Vec::new();
     for sig in CONTEXT_SIGNATURES {
-        let b_stock = hex::decode(sig.stock_hex).unwrap_or_default();
         let b_512 = hex::decode(sig.patch_512k_hex).unwrap_or_default();
         let b_900 = hex::decode(sig.patch_900k_hex).unwrap_or_default();
 
-        if let Some(off) = find_subslice(buf, &b_stock) {
+        let stock_hit = sig.stock_hexes.iter().find_map(|sh| {
+            let b_stock = hex::decode(sh).unwrap_or_default();
+            find_subslice(buf, &b_stock)
+        });
+
+        if let Some(off) = stock_hit {
             results.push(ContextGateHit {
                 id: sig.id,
                 desc: sig.desc,
@@ -674,6 +987,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             active_slot_bytes: 0,
             slots: Vec::new(),
             context_gates: Vec::new(),
+            native_checkpoints: None,
             error: None,
         };
     }
@@ -704,6 +1018,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
                     }
 
                     let context_gates = inspect_context_state(&buf);
+                    let native_checkpoints = inspect_native_checkpoint_profiles(&buf);
                     let slots: Vec<TemplateSlot> = templates.into_values().collect();
                     let total_slot_capacity: usize = slots.iter().map(|s| s.data_length).sum();
                     let active_slot_bytes: usize = slots.iter().map(|s| s.active_bytes).sum();
@@ -723,6 +1038,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
                         active_slot_bytes,
                         slots,
                         context_gates,
+                        native_checkpoints,
                         error: None,
                     }
                 }
@@ -739,6 +1055,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
                     active_slot_bytes: 0,
                     slots: Vec::new(),
                     context_gates: Vec::new(),
+                    native_checkpoints: None,
                     error: Some(e),
                 },
             }
@@ -756,6 +1073,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             active_slot_bytes: 0,
             slots: Vec::new(),
             context_gates: Vec::new(),
+            native_checkpoints: None,
             error: Some(format!("读取失败: {}", e)),
         },
     }
@@ -854,10 +1172,16 @@ pub fn apply_context_patch_to_buffer(
 ) -> Result<Vec<String>, String> {
     let mut logs = Vec::new();
     for sig in CONTEXT_SIGNATURES {
-        let b_stock = hex::decode(sig.stock_hex).map_err(|e| e.to_string())?;
-        let off_in_bak = match find_subslice(bak_buf, &b_stock) {
-            Some(off) => off,
-            None => continue,
+        let mut matched_stock: Option<(usize, Vec<u8>)> = None;
+        for sh in sig.stock_hexes {
+            let b_stock = hex::decode(sh).map_err(|e| e.to_string())?;
+            if let Some(off) = find_subslice(bak_buf, &b_stock) {
+                matched_stock = Some((off, b_stock));
+                break;
+            }
+        }
+        let Some((off_in_bak, b_stock)) = matched_stock else {
+            continue;
         };
         let replacement = match mode {
             ContextMode::Stock => b_stock,
@@ -1179,5 +1503,123 @@ mod tests {
             stock_bundle,
             "=== system_prompts/identity.tmpl (7 B) ===\nid-body\n\n=== system_prompts/plugins.tmpl (13 B) ===\nstock-plugins"
         );
+    }
+
+    fn make_inspection(
+        gates: Vec<ContextGateHit>,
+        native: Option<NativeCheckpointInfo>,
+    ) -> BinaryInspection {
+        BinaryInspection {
+            id: "cli".to_string(),
+            label: "test".to_string(),
+            path: PathBuf::from("test.exe"),
+            exists: true,
+            bak_exists: true,
+            file_size_mb: 1.0,
+            modified_slot_count: 0,
+            stripped_slot_count: 0,
+            total_slot_capacity: 0,
+            active_slot_bytes: 0,
+            slots: Vec::new(),
+            context_gates: gates,
+            native_checkpoints: native,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn test_inspect_native_checkpoint_profiles_and_status_labels() {
+        let mut fake_bin = Vec::new();
+        fake_bin.extend_from_slice(b"junk json:\"model_profiles,omitempty\" padding\0\0");
+        fake_bin.extend_from_slice(
+            br#"{
+  "base": {
+    "checkpoint-variant": "claude-1m_840k"
+  },
+  "model_profiles": {
+    "MODEL_PLACEHOLDER_M400": {
+      "CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\"max_token_limit\": \"256000\", \"enabled\": true}",
+      "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": "{\"max_token_limit\": \"840000\", \"enabled\": true}"
+    },
+    "MODEL_PLACEHOLDER_M432": {
+      "CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\"max_token_limit\": \"512000\", \"enabled\": true}"
+    },
+    "MODEL_PLACEHOLDER_M465": {
+      "CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\"max_token_limit\": \"512000\", \"enabled\": true}"
+    }
+  }
+}trailing_bytes"#,
+        );
+
+        let info = inspect_native_checkpoint_profiles(&fake_bin).expect("应解析出 model_profiles");
+        assert_eq!(info.primary_limit, 512_000);
+        assert_eq!(info.primary_profile_count, 2);
+        assert_eq!(info.total_profiles, 3);
+        assert_eq!(info.variant_name.as_deref(), Some("claude-1m_840k"));
+        assert_eq!(info.variant_limit, Some(840_000));
+
+        // 即使旧版 GetCheckpointConfig 256K 兜底门禁仍存在，现代内核也应识别为原生 512K 默认
+        let modern = make_inspection(
+            vec![ContextGateHit {
+                id: "cli_main_256k_cap",
+                desc: "legacy fallback",
+                mode: ContextMode::Stock,
+                offset: 0x100,
+            }],
+            Some(info),
+        );
+        assert!(modern.has_native_512k());
+        assert_eq!(modern.native_default_tokens(), Some(512_000));
+        assert_eq!(modern.context_status_short(), "512K 原生默认");
+        assert!(modern.context_status_detail().contains("claude-1m_840k"));
+
+        let legacy_cli = make_inspection(
+            vec![ContextGateHit {
+                id: "cli_main_256k_cap",
+                desc: "legacy cli",
+                mode: ContextMode::Stock,
+                offset: 0x100,
+            }],
+            None,
+        );
+        assert!(!legacy_cli.has_native_512k());
+        assert_eq!(legacy_cli.context_status_short(), "256K 默认");
+
+        let legacy_ide = make_inspection(
+            vec![ContextGateHit {
+                id: "ide_main_128k_cap",
+                desc: "legacy ide",
+                mode: ContextMode::Stock,
+                offset: 0x200,
+            }],
+            None,
+        );
+        assert_eq!(legacy_ide.context_status_short(), "128K 默认");
+
+        let unknown = make_inspection(Vec::new(), None);
+        assert_eq!(unknown.context_status_short(), "官方默认");
+    }
+
+    #[test]
+    fn test_v237_serializer_signature_roundtrip() {
+        let mut bak = vec![0x90u8; 32];
+        let v237_stock = hex::decode("4889442470488b8c24a00100008908b830000000").unwrap();
+        bak.extend_from_slice(&v237_stock);
+        bak.extend_from_slice(&[0xccu8; 16]);
+
+        let mut cur = bak.clone();
+        let hits0 = inspect_context_state(&cur);
+        assert_eq!(hits0.len(), 1);
+        assert_eq!(hits0[0].id, "cli_serializer_max_ctx");
+        assert_eq!(hits0[0].mode, ContextMode::Stock);
+
+        let logs = apply_context_patch_to_buffer(&mut cur, &bak, ContextMode::Unlock900K).unwrap();
+        assert_eq!(logs.len(), 1);
+        let hits1 = inspect_context_state(&cur);
+        assert_eq!(hits1.len(), 1);
+        assert_eq!(hits1[0].mode, ContextMode::Unlock900K);
+
+        let _ = apply_context_patch_to_buffer(&mut cur, &bak, ContextMode::Stock).unwrap();
+        assert_eq!(cur, bak);
     }
 }
