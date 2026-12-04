@@ -225,6 +225,8 @@ pub struct BinaryInspection {
     pub bak_exists: bool,
     /// 存在 .bak 备份文件，但与当前二进制不属于同一官方版本（APP 更新后遗留）
     pub bak_stale: bool,
+    /// 本次扫描检测到旧版 .bak 已过期且当前二进制为纯净官方版，已自动刷新 backup/*.bak
+    pub bak_auto_refreshed: bool,
     pub file_size_mb: f64,
     pub modified_slot_count: usize,
     pub stripped_slot_count: usize,
@@ -1043,7 +1045,7 @@ pub fn is_binary_apparently_stock(
     !any_slot_padded && !any_ctx_patched && !has_apply_edits_bypass(buf)
 }
 
-fn write_backup_file(bak_path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_backup_file(bak_path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = bak_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建备份目录失败 ({}): {}", parent.display(), e))?;
@@ -1179,6 +1181,7 @@ fn inspect_binary_buffer(
                 exists: true,
                 bak_exists,
                 bak_stale,
+                bak_auto_refreshed: false,
                 file_size_mb,
                 modified_slot_count,
                 stripped_slot_count,
@@ -1197,6 +1200,7 @@ fn inspect_binary_buffer(
             exists: true,
             bak_exists,
             bak_stale: false,
+            bak_auto_refreshed: false,
             file_size_mb,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -1210,8 +1214,36 @@ fn inspect_binary_buffer(
     }
 }
 
+/// 若 backup/ 下的主备份已过期且当前内核为官方纯净新版，自动用当前新版刷新该备份。
+fn refresh_stale_binary_backup_if_needed(
+    cur_buf: &[u8],
+    primary_bak: &Path,
+    res: &mut BinaryInspection,
+) -> bool {
+    if !res.bak_stale || !primary_bak.exists() || res.error.is_some() {
+        return false;
+    }
+    let Ok(cur_templates) = parse_pe_embed_templates(cur_buf) else {
+        return false;
+    };
+    if !is_binary_apparently_stock(cur_buf, &cur_templates) {
+        return false;
+    }
+    if write_backup_file(primary_bak, cur_buf).is_ok() {
+        res.bak_exists = true;
+        res.bak_stale = false;
+        res.bak_auto_refreshed = true;
+        for slot in &mut res.slots {
+            slot.stock_content = Some(slot.content.clone());
+        }
+        return true;
+    }
+    false
+}
+
 fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInspection {
     let exists = path.exists();
+    let primary_bak = binary_backup_path(&id, &path);
     let bak_paths = candidate_binary_baks(&id, &path);
     let bak_exists = !bak_paths.is_empty();
 
@@ -1223,6 +1255,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             exists: false,
             bak_exists,
             bak_stale: false,
+            bak_auto_refreshed: false,
             file_size_mb: 0.0,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -1246,6 +1279,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             if bak_exists && candidate_baks.is_empty() {
                 res.bak_stale = true;
             }
+            refresh_stale_binary_backup_if_needed(&buf, &primary_bak, &mut res);
             res
         }
         Err(e) => BinaryInspection {
@@ -1255,6 +1289,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             exists: true,
             bak_exists,
             bak_stale: false,
+            bak_auto_refreshed: false,
             file_size_mb: 0.0,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -1743,6 +1778,7 @@ mod tests {
             exists: true,
             bak_exists: true,
             bak_stale: false,
+            bak_auto_refreshed: false,
             file_size_mb: 1.0,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -2102,6 +2138,34 @@ mod tests {
         let mut dirty_logs = Vec::new();
         let err = ensure_compatible_binary_backup(&v2_dirty, &bak_path, &legacy_path, &mut dirty_logs);
         assert!(err.is_err());
+        assert_eq!(fs::read(&bak_path).unwrap(), v1_bak);
+
+        // 场景 3：扫描阶段遇到过期的 backup/*.bak 且当前内核纯净 -> 自动刷新；若当前内核已脏则保留过期告警不覆写
+        let mut clean_insp = inspect_binary_buffer(
+            "cli".to_string(),
+            "test".to_string(),
+            PathBuf::from("language_server.exe"),
+            &v2_clean,
+            std::slice::from_ref(&v1_bak),
+        );
+        assert!(clean_insp.bak_stale);
+        assert!(refresh_stale_binary_backup_if_needed(&v2_clean, &bak_path, &mut clean_insp));
+        assert!(!clean_insp.bak_stale);
+        assert!(clean_insp.bak_auto_refreshed);
+        assert_eq!(fs::read(&bak_path).unwrap(), v2_clean);
+
+        fs::write(&bak_path, &v1_bak).unwrap();
+        let mut dirty_insp = inspect_binary_buffer(
+            "cli".to_string(),
+            "test".to_string(),
+            PathBuf::from("language_server.exe"),
+            &v2_dirty,
+            std::slice::from_ref(&v1_bak),
+        );
+        assert!(dirty_insp.bak_stale);
+        assert!(!refresh_stale_binary_backup_if_needed(&v2_dirty, &bak_path, &mut dirty_insp));
+        assert!(dirty_insp.bak_stale);
+        assert!(!dirty_insp.bak_auto_refreshed);
         assert_eq!(fs::read(&bak_path).unwrap(), v1_bak);
 
         let _ = fs::remove_dir_all(&tmp_dir);

@@ -64,8 +64,10 @@ fn print_cli_status() {
         }
         println!(
             "    备份: {}",
-            if bin.bak_stale {
-                "检测到旧版本备份 (backup/*.bak 已过期，已忽略；下次修改时自动刷新)"
+            if bin.bak_auto_refreshed {
+                "已自动刷新为当前版本 (backup/*.bak)"
+            } else if bin.bak_stale {
+                "检测到旧版本备份 (backup/*.bak 已过期，因当前内核含修改未自动覆盖)"
             } else if bin.bak_exists {
                 "已存在 (backup/*.bak)"
             } else {
@@ -120,6 +122,9 @@ fn print_cli_status() {
     println!("  路径: {}", hud.asar_path.display());
     println!("  版本: {}", if hud.app_version.is_empty() { "-" } else { &hud.app_version });
     println!("  状态: {}", hud.state.label());
+    if hud.bak_auto_refreshed {
+        println!("  备份: 已自动刷新为当前版本 (backup/app.asar.bak)");
+    }
     println!(
         "  CDP 端口: {}",
         hud.cdp_port
@@ -144,7 +149,7 @@ AGY-TOOL v2.0 — Antigravity 合规增强中心 (Codemode / Output Guard / 512K
 
 用法:
   agy-tool.exe                                  # 启动独立轻量高密度 GUI 面板 (默认)
-  agy-tool.exe --status | --inspect             # 只读扫描合规插件、Node 环境、内核与 HUD 状态
+  agy-tool.exe --status | --inspect             # 扫描合规插件、Node 环境、内核与 HUD 状态 (自动刷新过期备份)
   agy-tool.exe --install-plugins                # 一键安装并启用全部 3 个合规插件 (0 改二进制)
   agy-tool.exe --uninstall-plugins              # 一键卸载全部合规插件并清理 config.json
   agy-tool.exe --check-plugins                  # 实机冒烟检测已安装插件的 MCP 握手与 Hook 响应

@@ -149,6 +149,7 @@ impl AgyToolApp {
             bak_path: PathBuf::new(),
             asar_exists: true,
             bak_exists: false,
+            bak_auto_refreshed: false,
             app_version: "扫描中…".to_string(),
             state: HudInstallState::Stock,
             cdp_port: None,
@@ -329,6 +330,11 @@ impl AgyToolApp {
         let ctx_text_rev = self.hud_ctx_text_rev;
         std::thread::spawn(move || {
             let binaries = inspect_all_binaries();
+            let refreshed_bin_labels: Vec<String> = binaries
+                .iter()
+                .filter(|b| b.exists && b.bak_auto_refreshed)
+                .map(|b| b.label.clone())
+                .collect();
             let stale_labels: Vec<String> = binaries
                 .iter()
                 .filter(|b| b.exists && b.bak_stale)
@@ -336,6 +342,8 @@ impl AgyToolApp {
                 .collect();
             let presets = discover_presets();
             let hud = inspect_hud_state_synced();
+            let hud_bak_refreshed = hud.bak_auto_refreshed;
+            let hud_version = hud.app_version.clone();
             let proc_status = check_running_processes();
             let node = detect_node();
             let plugins = inspect_all_plugins(&node);
@@ -356,10 +364,22 @@ impl AgyToolApp {
                     "✔ 已完成合规插件、Node.js 与内核状态扫描。".to_string(),
                 ));
             }
+            for label in refreshed_bin_labels {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "✔ 检测到 {} 已更新，已自动刷新基准备份 backup/*.bak。",
+                    label
+                )));
+            }
             for label in stale_labels {
                 let _ = tx.send(WorkerEvent::Log(format!(
-                    "ℹ 检测到 {} 已更新，旧版 backup/*.bak 已忽略（下次应用或还原时将自动刷新基准备份）。",
+                    "⚠ 检测到 {} 旧版 backup/*.bak 已过期（当前内核含修改，未自动覆盖）。",
                     label
+                )));
+            }
+            if hud_bak_refreshed {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "✔ 检测到 app.asar (v{}) 已更新，已自动刷新基准备份 backup/app.asar.bak。",
+                    hud_version
                 )));
             }
             let _ = tx.send(WorkerEvent::TaskFinished);
