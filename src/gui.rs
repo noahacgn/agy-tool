@@ -329,6 +329,11 @@ impl AgyToolApp {
         let ctx_text_rev = self.hud_ctx_text_rev;
         std::thread::spawn(move || {
             let binaries = inspect_all_binaries();
+            let stale_labels: Vec<String> = binaries
+                .iter()
+                .filter(|b| b.exists && b.bak_stale)
+                .map(|b| b.label.clone())
+                .collect();
             let presets = discover_presets();
             let hud = inspect_hud_state_synced();
             let proc_status = check_running_processes();
@@ -350,6 +355,12 @@ impl AgyToolApp {
                 let _ = tx.send(WorkerEvent::Log(
                     "✔ 已完成合规插件、Node.js 与内核状态扫描。".to_string(),
                 ));
+            }
+            for label in stale_labels {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "ℹ 检测到 {} 已更新，旧版 backup/*.bak 已忽略（下次应用或还原时将自动刷新基准备份）。",
+                    label
+                )));
             }
             let _ = tx.send(WorkerEvent::TaskFinished);
             egui_ctx.request_repaint();

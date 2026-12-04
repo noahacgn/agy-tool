@@ -211,6 +211,10 @@ pub struct ContextGateHit {
     pub offset: usize,
 }
 
+const APPLY_EDITS_PREFIX_HEX: &str = "488b71104889742458488b711848897424384889d1";
+const APPLY_EDITS_TAIL_STOCK_HEX: &str = "4883f8010f8474ffffff";
+const APPLY_EDITS_TAIL_BYPASS_HEX: &str = "4883f801e975ffffff90";
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BinaryInspection {
@@ -219,6 +223,8 @@ pub struct BinaryInspection {
     pub path: PathBuf,
     pub exists: bool,
     pub bak_exists: bool,
+    /// 存在 .bak 备份文件，但与当前二进制不属于同一官方版本（APP 更新后遗留）
+    pub bak_stale: bool,
     pub file_size_mb: f64,
     pub modified_slot_count: usize,
     pub stripped_slot_count: usize,
@@ -406,16 +412,17 @@ pub fn binary_backup_path(id: &str, target_path: &Path) -> PathBuf {
     app_backup_dir().join(bak_name)
 }
 
-fn resolve_existing_binary_bak(id: &str, target_path: &Path) -> Option<PathBuf> {
+fn candidate_binary_baks(id: &str, target_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
     let primary = binary_backup_path(id, target_path);
     if primary.exists() {
-        return Some(primary);
+        out.push(primary);
     }
     let legacy = PathBuf::from(format!("{}.bak", target_path.display()));
-    if legacy.exists() {
-        return Some(legacy);
+    if legacy.exists() && !out.iter().any(|p| p == &legacy) {
+        out.push(legacy);
     }
-    None
+    out
 }
 
 fn resolve_standalone_agy_path() -> PathBuf {
@@ -968,10 +975,245 @@ pub fn inspect_all_binaries() -> Vec<BinaryInspection> {
     })
 }
 
+fn pe_headers_slice(buf: &[u8]) -> Option<&[u8]> {
+    let pe_offset = read_u32_le(buf, 0x3c)? as usize;
+    if buf.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let num_sections = read_u16_le(buf, pe_offset + 6)? as usize;
+    let opt_hdr_size = read_u16_le(buf, pe_offset + 20)? as usize;
+    let sec_table_end = pe_offset
+        .checked_add(24)?
+        .checked_add(opt_hdr_size)?
+        .checked_add(num_sections.checked_mul(40)?)?;
+    let size_of_headers = read_u32_le(buf, pe_offset + 24 + 60)? as usize;
+    let header_end = size_of_headers.max(sec_table_end);
+    if header_end == 0 || header_end > buf.len() {
+        return None;
+    }
+    Some(&buf[..header_end])
+}
+
+/// 判断备份二进制与当前二进制是否源自同一官方版本（允许当前二进制带有等长原位补丁）。
+pub fn is_backup_compatible_with_binary(
+    cur_buf: &[u8],
+    cur_templates: &BTreeMap<String, TemplateSlot>,
+    bak_buf: &[u8],
+    bak_templates: &BTreeMap<String, TemplateSlot>,
+) -> bool {
+    if cur_buf.len() != bak_buf.len() {
+        return false;
+    }
+    match (pe_headers_slice(cur_buf), pe_headers_slice(bak_buf)) {
+        (Some(cur_hdr), Some(bak_hdr)) if cur_hdr == bak_hdr => {}
+        _ => return false,
+    }
+    if cur_templates.is_empty() || cur_templates.len() != bak_templates.len() {
+        return false;
+    }
+    cur_templates.iter().all(|(name, cur_slot)| {
+        bak_templates.get(name).is_some_and(|bak_slot| {
+            cur_slot.entry_offset == bak_slot.entry_offset
+                && cur_slot.data_offset == bak_slot.data_offset
+                && cur_slot.data_length == bak_slot.data_length
+        })
+    })
+}
+
+fn has_apply_edits_bypass(buf: &[u8]) -> bool {
+    let prefix = hex::decode(APPLY_EDITS_PREFIX_HEX).unwrap_or_default();
+    let tail_bypass = hex::decode(APPLY_EDITS_TAIL_BYPASS_HEX).unwrap_or_default();
+    let Some(prefix_off) = find_subslice(buf, &prefix) else {
+        return false;
+    };
+    let tail_off = prefix_off + prefix.len() + 5;
+    tail_off + tail_bypass.len() <= buf.len()
+        && &buf[tail_off..tail_off + tail_bypass.len()] == tail_bypass.as_slice()
+}
+
+/// 检测目标二进制是否不含已知补丁痕迹（无模板填充注释、无上下文门禁补丁、无 applyEdits 绕过）。
+pub fn is_binary_apparently_stock(
+    buf: &[u8],
+    templates: &BTreeMap<String, TemplateSlot>,
+) -> bool {
+    let any_slot_padded = templates.values().any(|s| s.is_modified || s.is_stripped);
+    let any_ctx_patched = inspect_context_state(buf)
+        .iter()
+        .any(|g| g.mode != ContextMode::Stock);
+    !any_slot_padded && !any_ctx_patched && !has_apply_edits_bypass(buf)
+}
+
+fn write_backup_file(bak_path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = bak_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建备份目录失败 ({}): {}", parent.display(), e))?;
+    }
+    let tmp_path = PathBuf::from(format!("{}.tmp", bak_path.display()));
+    fs::write(&tmp_path, data)
+        .map_err(|e| format!("写入临时备份失败 ({}): {}", tmp_path.display(), e))?;
+    if bak_path.exists() {
+        let _ = fs::remove_file(bak_path);
+    }
+    if let Err(e) = fs::rename(&tmp_path, bak_path) {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(bak_path, data)
+            .map_err(|e2| format!("更新备份失败 ({}): {} / {}", bak_path.display(), e, e2))?;
+    }
+    Ok(())
+}
+
+fn ensure_compatible_binary_backup(
+    cur_buf: &[u8],
+    bak_path: &Path,
+    legacy_bak_path: &Path,
+    logs: &mut Vec<String>,
+) -> Result<Vec<u8>, String> {
+    let cur_templates = parse_pe_embed_templates(cur_buf)?;
+
+    let mut stale_primary_found = false;
+    if bak_path.exists() {
+        if let Ok(bak_buf) = fs::read(bak_path) {
+            if let Ok(bak_templates) = parse_pe_embed_templates(&bak_buf) {
+                if is_backup_compatible_with_binary(
+                    cur_buf,
+                    &cur_templates,
+                    &bak_buf,
+                    &bak_templates,
+                ) {
+                    return Ok(bak_buf);
+                }
+            }
+        }
+        stale_primary_found = true;
+    }
+
+    if legacy_bak_path.exists() && legacy_bak_path != bak_path {
+        if let Ok(legacy_buf) = fs::read(legacy_bak_path) {
+            if let Ok(legacy_templates) = parse_pe_embed_templates(&legacy_buf) {
+                if is_backup_compatible_with_binary(
+                    cur_buf,
+                    &cur_templates,
+                    &legacy_buf,
+                    &legacy_templates,
+                ) && is_binary_apparently_stock(&legacy_buf, &legacy_templates)
+                {
+                    write_backup_file(bak_path, &legacy_buf)?;
+                    logs.push(format!(
+                        "  [BACKUP] 已迁移同版本原始备份: {}",
+                        bak_path.display()
+                    ));
+                    return Ok(legacy_buf);
+                }
+            }
+        }
+    }
+
+    if !is_binary_apparently_stock(cur_buf, &cur_templates) {
+        return Err(format!(
+            "检测到当前内核带有已修改补丁，但备份 {} {}；为避免跨版本偏移错位损坏程序，已中止写入。请先恢复或重装官方客户端后再操作。",
+            bak_path.display(),
+            if stale_primary_found {
+                "属于旧版本（已过期）"
+            } else {
+                "不存在"
+            }
+        ));
+    }
+
+    write_backup_file(bak_path, cur_buf)?;
+    if stale_primary_found {
+        logs.push(format!(
+            "  [BACKUP] 检测到内核已更新，旧备份已过期，已自动刷新为当前新版基准备份: {}",
+            bak_path.display()
+        ));
+    } else {
+        logs.push(format!("  [BACKUP] 已创建原始备份: {}", bak_path.display()));
+    }
+    Ok(cur_buf.to_vec())
+}
+
+fn inspect_binary_buffer(
+    id: String,
+    label: String,
+    path: PathBuf,
+    buf: &[u8],
+    candidate_baks: &[Vec<u8>],
+) -> BinaryInspection {
+    let file_size_mb = buf.len() as f64 / (1024.0 * 1024.0);
+    let bak_exists = !candidate_baks.is_empty();
+
+    match parse_pe_embed_templates(buf) {
+        Ok(mut templates) => {
+            let compatible_bak = candidate_baks.iter().find_map(|bak_buf| {
+                let bak_map = parse_pe_embed_templates(bak_buf).ok()?;
+                is_backup_compatible_with_binary(buf, &templates, bak_buf, &bak_map)
+                    .then_some((bak_buf.as_slice(), bak_map))
+            });
+            let bak_stale = bak_exists && compatible_bak.is_none();
+
+            if let Some((bak_buf, bak_map)) = compatible_bak {
+                for (name, slot) in templates.iter_mut() {
+                    if let Some(bak_slot) = bak_map.get(name) {
+                        let cur_end = (slot.data_offset + slot.data_length).min(buf.len());
+                        let bak_end =
+                            (bak_slot.data_offset + bak_slot.data_length).min(bak_buf.len());
+                        slot.is_modified = buf[slot.data_offset..cur_end]
+                            != bak_buf[bak_slot.data_offset..bak_end];
+                        slot.stock_content = Some(bak_slot.content.clone());
+                    }
+                }
+            }
+
+            let context_gates = inspect_context_state(buf);
+            let native_checkpoints = inspect_native_checkpoint_profiles(buf);
+            let slots: Vec<TemplateSlot> = templates.into_values().collect();
+            let total_slot_capacity: usize = slots.iter().map(|s| s.data_length).sum();
+            let active_slot_bytes: usize = slots.iter().map(|s| s.active_bytes).sum();
+            let modified_slot_count = slots.iter().filter(|s| s.is_modified).count();
+            let stripped_slot_count = slots.iter().filter(|s| s.is_stripped).count();
+
+            BinaryInspection {
+                id,
+                label,
+                path,
+                exists: true,
+                bak_exists,
+                bak_stale,
+                file_size_mb,
+                modified_slot_count,
+                stripped_slot_count,
+                total_slot_capacity,
+                active_slot_bytes,
+                slots,
+                context_gates,
+                native_checkpoints,
+                error: None,
+            }
+        }
+        Err(e) => BinaryInspection {
+            id,
+            label,
+            path,
+            exists: true,
+            bak_exists,
+            bak_stale: false,
+            file_size_mb,
+            modified_slot_count: 0,
+            stripped_slot_count: 0,
+            total_slot_capacity: 0,
+            active_slot_bytes: 0,
+            slots: Vec::new(),
+            context_gates: Vec::new(),
+            native_checkpoints: None,
+            error: Some(e),
+        },
+    }
+}
+
 fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInspection {
     let exists = path.exists();
-    let existing_bak = resolve_existing_binary_bak(&id, &path);
-    let bak_exists = existing_bak.is_some();
+    let bak_paths = candidate_binary_baks(&id, &path);
+    let bak_exists = !bak_paths.is_empty();
 
     if !exists {
         return BinaryInspection {
@@ -980,6 +1222,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             path,
             exists: false,
             bak_exists,
+            bak_stale: false,
             file_size_mb: 0.0,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -994,71 +1237,16 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
 
     match fs::read(&path) {
         Ok(buf) => {
-            let file_size_mb = buf.len() as f64 / (1024.0 * 1024.0);
-            let bak_buf_opt = existing_bak.as_ref().and_then(|p| fs::read(p).ok());
-            let bak_templates_opt = bak_buf_opt
-                .as_deref()
-                .and_then(|bb| parse_pe_embed_templates(bb).ok());
-
-            match parse_pe_embed_templates(&buf) {
-                Ok(mut templates) => {
-                    for (name, slot) in templates.iter_mut() {
-                        if let (Some(bak_buf), Some(bak_map)) =
-                            (bak_buf_opt.as_deref(), bak_templates_opt.as_ref())
-                        {
-                            if let Some(bak_slot) = bak_map.get(name) {
-                                let cur_end = (slot.data_offset + slot.data_length).min(buf.len());
-                                let bak_end =
-                                    (bak_slot.data_offset + bak_slot.data_length).min(bak_buf.len());
-                                slot.is_modified = buf[slot.data_offset..cur_end]
-                                    != bak_buf[bak_slot.data_offset..bak_end];
-                                slot.stock_content = Some(bak_slot.content.clone());
-                            }
-                        }
-                    }
-
-                    let context_gates = inspect_context_state(&buf);
-                    let native_checkpoints = inspect_native_checkpoint_profiles(&buf);
-                    let slots: Vec<TemplateSlot> = templates.into_values().collect();
-                    let total_slot_capacity: usize = slots.iter().map(|s| s.data_length).sum();
-                    let active_slot_bytes: usize = slots.iter().map(|s| s.active_bytes).sum();
-                    let modified_slot_count = slots.iter().filter(|s| s.is_modified).count();
-                    let stripped_slot_count = slots.iter().filter(|s| s.is_stripped).count();
-
-                    BinaryInspection {
-                        id,
-                        label,
-                        path,
-                        exists: true,
-                        bak_exists,
-                        file_size_mb,
-                        modified_slot_count,
-                        stripped_slot_count,
-                        total_slot_capacity,
-                        active_slot_bytes,
-                        slots,
-                        context_gates,
-                        native_checkpoints,
-                        error: None,
-                    }
-                }
-                Err(e) => BinaryInspection {
-                    id,
-                    label,
-                    path,
-                    exists: true,
-                    bak_exists,
-                    file_size_mb,
-                    modified_slot_count: 0,
-                    stripped_slot_count: 0,
-                    total_slot_capacity: 0,
-                    active_slot_bytes: 0,
-                    slots: Vec::new(),
-                    context_gates: Vec::new(),
-                    native_checkpoints: None,
-                    error: Some(e),
-                },
+            let candidate_baks: Vec<Vec<u8>> = bak_paths
+                .iter()
+                .filter_map(|p| fs::read(p).ok())
+                .collect();
+            let mut res = inspect_binary_buffer(id, label, path, &buf, &candidate_baks);
+            res.bak_exists = bak_exists;
+            if bak_exists && candidate_baks.is_empty() {
+                res.bak_stale = true;
             }
+            res
         }
         Err(e) => BinaryInspection {
             id,
@@ -1066,6 +1254,7 @@ fn inspect_single_binary(id: String, label: String, path: PathBuf) -> BinaryInsp
             path,
             exists: true,
             bak_exists,
+            bak_stale: false,
             file_size_mb: 0.0,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -1086,6 +1275,12 @@ pub fn apply_prompt_patch_to_buffer(
 ) -> Result<String, String> {
     let bak_templates = parse_pe_embed_templates(bak_buf)?;
     let cur_templates = parse_pe_embed_templates(buf)?;
+    if !is_backup_compatible_with_binary(buf, &cur_templates, bak_buf, &bak_templates) {
+        return Err(
+            "备份文件 (backup/*.bak) 与当前内核版本不一致，已中止提示词补丁写入以防损坏程序"
+                .to_string(),
+        );
+    }
 
     // 预先校验各目标槽位字节上限
     let mut ops: Vec<(String, &String)> = Vec::with_capacity(patch.slots.len());
@@ -1134,15 +1329,19 @@ pub fn apply_prompt_patch_to_buffer(
 
     // 处理 CLI v2.29+ genericsystemprompt.applyEdits 的启动模板子串强校验 (防止 code=2 panic)
     // 原版特征: mov rsi,[rcx+10h]; mov [rsp+58h],rsi; mov rsi,[rcx+18h]; mov [rsp+38h],rsi; mov rcx,rdx; call strings.Count; cmp rax,1; je -0x8c
-    let apply_edits_prefix =
-        hex::decode("488b71104889742458488b711848897424384889d1").unwrap_or_default();
-    let apply_edits_tail_stock = hex::decode("4883f8010f8474ffffff").unwrap_or_default();
-    let apply_edits_tail_bypass = hex::decode("4883f801e975ffffff90").unwrap_or_default();
+    let apply_edits_prefix = hex::decode(APPLY_EDITS_PREFIX_HEX).unwrap_or_default();
+    let apply_edits_tail_stock = hex::decode(APPLY_EDITS_TAIL_STOCK_HEX).unwrap_or_default();
+    let apply_edits_tail_bypass = hex::decode(APPLY_EDITS_TAIL_BYPASS_HEX).unwrap_or_default();
 
     if let Some(prefix_off) = find_subslice(bak_buf, &apply_edits_prefix) {
         let tail_off = prefix_off + apply_edits_prefix.len() + 5; // 跳过 5 字节 call strings.Count
         if tail_off + 10 <= bak_buf.len()
+            && tail_off + 10 <= buf.len()
             && &bak_buf[tail_off..tail_off + 10] == apply_edits_tail_stock.as_slice()
+            && &buf[prefix_off..prefix_off + apply_edits_prefix.len()]
+                == apply_edits_prefix.as_slice()
+            && (&buf[tail_off..tail_off + 10] == apply_edits_tail_stock.as_slice()
+                || &buf[tail_off..tail_off + 10] == apply_edits_tail_bypass.as_slice())
         {
             if is_stock {
                 buf[tail_off..tail_off + 10].copy_from_slice(&apply_edits_tail_stock);
@@ -1170,7 +1369,26 @@ pub fn apply_context_patch_to_buffer(
     bak_buf: &[u8],
     mode: ContextMode,
 ) -> Result<Vec<String>, String> {
-    let mut logs = Vec::new();
+    if buf.len() != bak_buf.len() {
+        return Err(format!(
+            "备份文件与当前内核大小不一致 ({}B != {}B)，已中止上下文补丁写入以防偏移错位",
+            bak_buf.len(),
+            buf.len()
+        ));
+    }
+    if buf.starts_with(b"MZ") || bak_buf.starts_with(b"MZ") {
+        match (pe_headers_slice(buf), pe_headers_slice(bak_buf)) {
+            (Some(cur_hdr), Some(bak_hdr)) if cur_hdr == bak_hdr => {}
+            _ => {
+                return Err(
+                    "备份文件 (backup/*.bak) 与当前内核 PE 头不一致，已中止上下文补丁写入以防损坏程序"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let mut pending: Vec<(&'static str, usize, Vec<u8>)> = Vec::new();
     for sig in CONTEXT_SIGNATURES {
         let mut matched_stock: Option<(usize, Vec<u8>)> = None;
         for sh in sig.stock_hexes {
@@ -1183,13 +1401,36 @@ pub fn apply_context_patch_to_buffer(
         let Some((off_in_bak, b_stock)) = matched_stock else {
             continue;
         };
+        let b_512 = hex::decode(sig.patch_512k_hex).map_err(|e| e.to_string())?;
+        let b_900 = hex::decode(sig.patch_900k_hex).map_err(|e| e.to_string())?;
+        let end = off_in_bak + b_stock.len();
+        let cur_slice = buf.get(off_in_bak..end).ok_or_else(|| {
+            format!(
+                "上下文门禁 {} 偏移 0x{:X} 越界，已中止写入",
+                sig.id, off_in_bak
+            )
+        })?;
+        if cur_slice != b_stock.as_slice()
+            && cur_slice != b_512.as_slice()
+            && cur_slice != b_900.as_slice()
+        {
+            return Err(format!(
+                "目标内核 0x{:X} 处字节与门禁 {} 的已知形态不匹配（备份与内核可能版本不一致），已中止写入",
+                off_in_bak, sig.id
+            ));
+        }
         let replacement = match mode {
             ContextMode::Stock => b_stock,
-            ContextMode::Unlock512K => hex::decode(sig.patch_512k_hex).map_err(|e| e.to_string())?,
-            ContextMode::Unlock900K => hex::decode(sig.patch_900k_hex).map_err(|e| e.to_string())?,
+            ContextMode::Unlock512K => b_512,
+            ContextMode::Unlock900K => b_900,
         };
+        pending.push((sig.desc, off_in_bak, replacement));
+    }
+
+    let mut logs = Vec::new();
+    for (desc, off_in_bak, replacement) in pending {
         buf[off_in_bak..off_in_bak + replacement.len()].copy_from_slice(&replacement);
-        logs.push(format!("{} @{} -> {:?}", sig.desc, off_in_bak, mode));
+        logs.push(format!("{} @{} -> {:?}", desc, off_in_bak, mode));
     }
     Ok(logs)
 }
@@ -1259,27 +1500,13 @@ pub fn execute_patch_operations(
         }
         processed_count += 1;
         logs.push(format!("▶ 正在处理: {} ({})", label, path.display()));
-        let bak_path = binary_backup_path(&id, &path);
-        if !bak_path.exists() {
-            if let Some(parent) = bak_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建备份目录失败 ({}): {}", parent.display(), e))?;
-            }
-            let legacy_bak = PathBuf::from(format!("{}.bak", path.display()));
-            let src_for_bak = if legacy_bak.exists() {
-                &legacy_bak
-            } else {
-                &path
-            };
-            fs::copy(src_for_bak, &bak_path)
-                .map_err(|e| format!("创建备份失败 ({}): {}", bak_path.display(), e))?;
-            logs.push(format!("  [BACKUP] 已创建原始备份: {}", bak_path.display()));
-        }
-
         let orig_disk_buf =
             fs::read(&path).map_err(|e| format!("读取目标二进制失败: {}", e))?;
         let mut cur_buf = orig_disk_buf.clone();
-        let bak_buf = fs::read(&bak_path).map_err(|e| format!("读取备份二进制失败: {}", e))?;
+        let bak_path = binary_backup_path(&id, &path);
+        let legacy_bak = PathBuf::from(format!("{}.bak", path.display()));
+        let bak_buf =
+            ensure_compatible_binary_backup(&orig_disk_buf, &bak_path, &legacy_bak, &mut logs)?;
 
         if let Some(patch) = prompt_patch {
             let msg = apply_prompt_patch_to_buffer(&mut cur_buf, &bak_buf, patch)?;
@@ -1515,6 +1742,7 @@ mod tests {
             path: PathBuf::from("test.exe"),
             exists: true,
             bak_exists: true,
+            bak_stale: false,
             file_size_mb: 1.0,
             modified_slot_count: 0,
             stripped_slot_count: 0,
@@ -1621,5 +1849,261 @@ mod tests {
 
         let _ = apply_context_patch_to_buffer(&mut cur, &bak, ContextMode::Stock).unwrap();
         assert_eq!(cur, bak);
+    }
+
+    fn build_fake_pe_binary(
+        timestamp: u32,
+        templates: &[(&str, &str)],
+        gate_offset_pad: usize,
+    ) -> Vec<u8> {
+        const PE_OFF: usize = 0x80;
+        const OPT_HDR_SIZE: usize = 240;
+        const SIZE_OF_HEADERS: usize = 0x200;
+        const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+        const SEC_VADDR: u32 = 0x1000;
+        const SEC_RAW_PTR: u32 = SIZE_OF_HEADERS as u32;
+        const FULL_PREFIX: &str =
+            "google3/third_party/jetski/prompt/template_provider/templates/";
+
+        let mut sec = Vec::new();
+        let mut meta = Vec::new();
+
+        for (short, body) in templates {
+            let full = format!("{}{}", FULL_PREFIX, short);
+            let name_rel = sec.len();
+            sec.extend_from_slice(full.as_bytes());
+            sec.push(0);
+            let data_rel = sec.len();
+            sec.extend_from_slice(body.as_bytes());
+            sec.push(0);
+            meta.push((name_rel, full.len(), data_rel, body.len()));
+        }
+
+        // 对齐到 8 字节后写入 Go embed.FS 48B 槽位数组
+        while sec.len() % 8 != 0 {
+            sec.push(0);
+        }
+        for (name_rel, name_len, data_rel, data_len) in meta {
+            let name_va = IMAGE_BASE + (SEC_VADDR as u64) + (name_rel as u64);
+            let data_va = IMAGE_BASE + (SEC_VADDR as u64) + (data_rel as u64);
+            sec.extend_from_slice(&name_va.to_le_bytes());
+            sec.extend_from_slice(&(name_len as u64).to_le_bytes());
+            sec.extend_from_slice(&data_va.to_le_bytes());
+            sec.extend_from_slice(&(data_len as u64).to_le_bytes());
+            sec.extend_from_slice(&[0u8; 16]);
+        }
+
+        sec.extend(std::iter::repeat_n(0x90u8, gate_offset_pad));
+        let stock_gate = hex::decode(CONTEXT_SIGNATURES[0].stock_hexes[0]).unwrap();
+        sec.extend_from_slice(&stock_gate);
+        sec.extend_from_slice(&[0xccu8; 32]);
+
+        let mut buf = vec![0u8; SIZE_OF_HEADERS + sec.len()];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(PE_OFF as u32).to_le_bytes());
+        buf[PE_OFF..PE_OFF + 4].copy_from_slice(b"PE\0\0");
+        buf[PE_OFF + 6..PE_OFF + 8].copy_from_slice(&1u16.to_le_bytes());
+        buf[PE_OFF + 8..PE_OFF + 12].copy_from_slice(&timestamp.to_le_bytes());
+        buf[PE_OFF + 20..PE_OFF + 22].copy_from_slice(&(OPT_HDR_SIZE as u16).to_le_bytes());
+
+        let opt_off = PE_OFF + 24;
+        buf[opt_off..opt_off + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        buf[opt_off + 24..opt_off + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        buf[opt_off + 60..opt_off + 64].copy_from_slice(&(SIZE_OF_HEADERS as u32).to_le_bytes());
+
+        let sec_hdr_off = opt_off + OPT_HDR_SIZE;
+        buf[sec_hdr_off..sec_hdr_off + 6].copy_from_slice(b".rdata");
+        let sec_len = sec.len() as u32;
+        buf[sec_hdr_off + 8..sec_hdr_off + 12].copy_from_slice(&sec_len.to_le_bytes());
+        buf[sec_hdr_off + 12..sec_hdr_off + 16].copy_from_slice(&SEC_VADDR.to_le_bytes());
+        buf[sec_hdr_off + 16..sec_hdr_off + 20].copy_from_slice(&sec_len.to_le_bytes());
+        buf[sec_hdr_off + 20..sec_hdr_off + 24].copy_from_slice(&SEC_RAW_PTR.to_le_bytes());
+
+        buf[SIZE_OF_HEADERS..].copy_from_slice(&sec);
+        buf
+    }
+
+    #[test]
+    fn test_stale_backup_ignored_on_inspection_and_no_false_modified() {
+        let v1_bak = build_fake_pe_binary(
+            100,
+            &[
+                ("system_prompts/identity.tmpl", "identity-body-v1"),
+                ("system_prompts/artifacts.tmpl", "old-artifacts-body-length-28"),
+                ("system_prompts/guidelines.tmpl", "same-guidelines-content"),
+            ],
+            16,
+        );
+        let v2_cur = build_fake_pe_binary(
+            200,
+            &[
+                ("system_prompts/identity.tmpl", "identity-body-v1"),
+                ("system_prompts/artifacts.tmpl", "new-artifacts-shorter"),
+                ("system_prompts/guidelines.tmpl", "same-guidelines-content"),
+            ],
+            48,
+        );
+
+        let insp = inspect_binary_buffer(
+            "cli".to_string(),
+            "test".to_string(),
+            PathBuf::from("language_server.exe"),
+            &v2_cur,
+            &[v1_bak],
+        );
+        assert!(insp.bak_exists);
+        assert!(insp.bak_stale, "旧版本备份应被标记为过期");
+        assert_eq!(insp.modified_slot_count, 0, "新版官方原版不应误报已修改");
+        assert!(insp.is_prompt_stock());
+        assert!(insp.slots.iter().all(|s| !s.is_modified && s.stock_content.is_none()));
+    }
+
+    #[test]
+    fn test_compatible_backup_detects_modified_and_provides_stock_content() {
+        let v2_bak = build_fake_pe_binary(
+            200,
+            &[
+                ("system_prompts/identity.tmpl", "identity-body-v2"),
+                ("system_prompts/artifacts.tmpl", "new-artifacts-original-body"),
+            ],
+            32,
+        );
+        let mut v2_patched = v2_bak.clone();
+        let mut patch = PromptPatch {
+            name: "strip-artifacts".to_string(),
+            slots: BTreeMap::new(),
+        };
+        patch
+            .slots
+            .insert("system_prompts/artifacts.tmpl".to_string(), String::new());
+        apply_prompt_patch_to_buffer(&mut v2_patched, &v2_bak, &patch).unwrap();
+
+        let insp = inspect_binary_buffer(
+            "cli".to_string(),
+            "test".to_string(),
+            PathBuf::from("language_server.exe"),
+            &v2_patched,
+            &[v2_bak],
+        );
+        assert!(insp.bak_exists);
+        assert!(!insp.bak_stale);
+        assert_eq!(insp.modified_slot_count, 1);
+        assert_eq!(insp.stripped_slot_count, 1);
+        let art = insp
+            .slots
+            .iter()
+            .find(|s| s.short_name == "system_prompts/artifacts.tmpl")
+            .unwrap();
+        assert!(art.is_modified);
+        assert!(art.is_stripped);
+        assert_eq!(
+            art.stock_content.as_deref(),
+            Some("new-artifacts-original-body")
+        );
+    }
+
+    #[test]
+    fn test_cross_version_patch_refused_without_corrupting_buffer() {
+        let v1_bak = build_fake_pe_binary(
+            100,
+            &[
+                ("system_prompts/identity.tmpl", "identity-body"),
+                ("system_prompts/artifacts.tmpl", "old-artifacts-body-1234567890"),
+            ],
+            16,
+        );
+        let v2_cur = build_fake_pe_binary(
+            200,
+            &[
+                ("system_prompts/identity.tmpl", "identity-body"),
+                ("system_prompts/artifacts.tmpl", "new-artifacts-body"),
+            ],
+            64,
+        );
+
+        let mut cur_for_prompt = v2_cur.clone();
+        assert!(apply_prompt_patch_to_buffer(&mut cur_for_prompt, &v1_bak, &PromptPatch::stock()).is_err());
+        assert_eq!(cur_for_prompt, v2_cur, "跨版本提示词写入被拒绝后目标缓冲必须保持原样");
+
+        let mut cur_for_ctx = v2_cur.clone();
+        assert!(apply_context_patch_to_buffer(&mut cur_for_ctx, &v1_bak, ContextMode::Unlock900K).is_err());
+        assert_eq!(cur_for_ctx, v2_cur, "跨版本上下文写入被拒绝后目标缓冲必须保持原样");
+
+        // 即使长度完全一致，若门禁偏移位置字节不匹配也必须原子拒绝写入
+        let stock_gate = hex::decode(CONTEXT_SIGNATURES[0].stock_hexes[0]).unwrap();
+        let mut fake_bak = vec![0x90u8; 64];
+        fake_bak[8..8 + stock_gate.len()].copy_from_slice(&stock_gate);
+        let mut shifted_cur = vec![0x90u8; 64];
+        shifted_cur[24..24 + stock_gate.len()].copy_from_slice(&stock_gate);
+        let before = shifted_cur.clone();
+        assert!(apply_context_patch_to_buffer(&mut shifted_cur, &fake_bak, ContextMode::Unlock900K).is_err());
+        assert_eq!(shifted_cur, before);
+    }
+
+    #[test]
+    fn test_ensure_compatible_backup_auto_refreshes_clean_update_and_blocks_dirty_binary() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "agy_tool_bak_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let bak_path = tmp_dir.join("language_server.exe.bak");
+        let legacy_path = tmp_dir.join("legacy.bak");
+
+        let v1_bak = build_fake_pe_binary(
+            100,
+            &[
+                ("system_prompts/identity.tmpl", "identity-v1"),
+                ("system_prompts/artifacts.tmpl", "artifacts-v1-old-body"),
+            ],
+            16,
+        );
+        let v2_clean = build_fake_pe_binary(
+            200,
+            &[
+                ("system_prompts/identity.tmpl", "identity-v2"),
+                ("system_prompts/artifacts.tmpl", "artifacts-v2-new-body-longer"),
+            ],
+            48,
+        );
+
+        // 场景 1：旧版 .bak + 纯净新版内核 -> 自动刷新 .bak 并支持完整打补丁/还原闭环
+        fs::write(&bak_path, &v1_bak).unwrap();
+        let mut logs = Vec::new();
+        let refreshed_bak =
+            ensure_compatible_binary_backup(&v2_clean, &bak_path, &legacy_path, &mut logs).unwrap();
+        assert_eq!(refreshed_bak, v2_clean);
+        assert_eq!(fs::read(&bak_path).unwrap(), v2_clean);
+        assert!(logs.iter().any(|l| l.contains("已自动刷新")));
+
+        let mut working = v2_clean.clone();
+        let mut patch = PromptPatch {
+            name: "strip".to_string(),
+            slots: BTreeMap::new(),
+        };
+        patch
+            .slots
+            .insert("system_prompts/artifacts.tmpl".to_string(), String::new());
+        apply_prompt_patch_to_buffer(&mut working, &refreshed_bak, &patch).unwrap();
+        apply_context_patch_to_buffer(&mut working, &refreshed_bak, ContextMode::Unlock900K)
+            .unwrap();
+        assert_ne!(working, v2_clean);
+
+        apply_prompt_patch_to_buffer(&mut working, &refreshed_bak, &PromptPatch::stock()).unwrap();
+        apply_context_patch_to_buffer(&mut working, &refreshed_bak, ContextMode::Stock).unwrap();
+        assert_eq!(working, v2_clean);
+
+        // 场景 2：旧版 .bak + 已带补丁的脏新版内核 -> 拒绝用旧 .bak 写入，也绝不用脏内核覆写 .bak
+        let mut v2_dirty = v2_clean.clone();
+        apply_prompt_patch_to_buffer(&mut v2_dirty, &v2_clean, &patch).unwrap();
+        fs::write(&bak_path, &v1_bak).unwrap();
+        let mut dirty_logs = Vec::new();
+        let err = ensure_compatible_binary_backup(&v2_dirty, &bak_path, &legacy_path, &mut dirty_logs);
+        assert!(err.is_err());
+        assert_eq!(fs::read(&bak_path).unwrap(), v1_bak);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

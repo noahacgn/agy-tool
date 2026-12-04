@@ -64,7 +64,9 @@ fn print_cli_status() {
         }
         println!(
             "    备份: {}",
-            if bin.bak_exists {
+            if bin.bak_stale {
+                "检测到旧版本备份 (backup/*.bak 已过期，已忽略；下次修改时自动刷新)"
+            } else if bin.bak_exists {
                 "已存在 (backup/*.bak)"
             } else {
                 "尚未创建 (首次修改时自动备份到 backup/)"
